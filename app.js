@@ -1907,24 +1907,76 @@
 
   /* 6j. Chapter editor ------------------------------------------------------ */
   /* Story bible -------------------------------------------------------------- */
-  /* A private notebook for each series: characters, places, timeline, rules, items and open threads.
+  /* A private notebook for each series: characters, places, groups, timeline, rules, terms, items
+     and open threads, plus one style sheet per series.
      Only the writer can read it (Supabase RLS). Readers only see entries the writer marks visible,
      through the reader_bible() function, and only up to the chapter they have reached.
-     Needs story-bible.sql to be run once in Supabase. */
+     Needs story-bible.sql, then story-bible-v2.sql (terms, groups, style sheet, reveal stages,
+     connections), run once each in Supabase.
+     Everything added in v2 lives in the entry's `details` jsonb:
+       details.image          photo URL (stored in the "covers" bucket, like covers)
+       details.arc            characters: backstory and arc (private)
+       details.stages         extra reader stages [{ from, text }] or [{ end: true, text }]
+       details.links          connections [{ to, rel, label, back, hide, from }], stored on one side only
+       details.order          timeline: position in story order
+       details.resolved_in    threads: chapter that paid it off
+       details.hints_add / hints_remove   threads: hint chapters added or hidden by hand
+       details.source, details.say        terms: where the word comes from, pronunciation
+     The style sheet is an entry of kind 'style' holding details.pov, tense, tone, pov_note, rules, spell. */
   const BIBLE_KINDS = [
     { k: 'character', label: 'Characters', one: 'character', roleLabel: 'Role in the story', rolePh: 'Lead, guide, rival…' },
     { k: 'place', label: 'Places', one: 'place', roleLabel: 'What kind of place', rolePh: 'Roadside inn, capital city…' },
+    { k: 'group', label: 'Groups', one: 'group', roleLabel: 'What kind of group', rolePh: 'Company, crew, family, cult…' },
     { k: 'timeline', label: 'Timeline', one: 'event', roleLabel: 'When it happens', rolePh: 'Ten years before Ch. 1…' },
     { k: 'rule', label: 'Rules & lore', one: 'rule', roleLabel: 'The rule in one line', rolePh: 'Magic always costs a memory…' },
+    { k: 'term', label: 'Terms', one: 'term', roleLabel: 'Meaning in a few words', rolePh: 'The money players earn in the game' },
     { k: 'item', label: 'Items', one: 'item', roleLabel: 'What it is', rolePh: 'A letter that won’t open…' },
     { k: 'thread', label: 'Open threads', one: 'thread', roleLabel: 'The question readers are waiting on', rolePh: 'Who is behind the locked door?' },
   ];
   const BIBLE_KIND = Object.fromEntries(BIBLE_KINDS.map((x) => [x.k, x]));
   const BIBLE_COLORS = ['#c8102e', '#0f766e', '#7c3aed', '#c2410c', '#0369a1', '#17181c', '#4d7c0f', '#9d174d'];
+  const NEW_KINDS = new Set(['term', 'group', 'style']);
+  /** Connection types. `label` is how this entry relates to the other one, `back` is how the other one sees it. */
+  const LINK_TYPES = [
+    { k: 'partner', label: 'Partner of', back: 'Partner of' },
+    { k: 'family', label: 'Family of', back: 'Family of' },
+    { k: 'parent', label: 'Parent of', back: 'Child of' },
+    { k: 'sibling', label: 'Sibling of', back: 'Sibling of' },
+    { k: 'friend', label: 'Friend of', back: 'Friend of' },
+    { k: 'rival', label: 'Rival of', back: 'Rival of' },
+    { k: 'works', label: 'Works for', back: 'Employs' },
+    { k: 'member', label: 'Member of', back: 'Has member' },
+    { k: 'leads', label: 'Leads', back: 'Led by' },
+    { k: 'lives', label: 'Lives at', back: 'Home of' },
+    { k: 'based', label: 'Based at', back: 'Base of' },
+    { k: 'in', label: 'Located in', back: 'Contains' },
+    { k: 'owns', label: 'Owns', back: 'Owned by' },
+    { k: 'made', label: 'Made by', back: 'Made' },
+    { k: 'hunts', label: 'Hunts', back: 'Hunted by' },
+    { k: 'knows', label: 'Knows about', back: 'Known to' },
+    { k: 'custom', label: 'Something else…', back: '' },
+  ];
+  const LINK_TYPE = Object.fromEntries(LINK_TYPES.map((x) => [x.k, x]));
+  const TERM_SOURCES = ['Invented word', 'In-world name or brand', 'Slang or jargon', 'From another language', 'Other'];
+  const POV_OPTIONS = ['First person', 'Close third, one character', 'Close third, several characters', 'Omniscient', 'Second person', 'Mixed'];
+  const TENSE_OPTIONS = ['Past', 'Present', 'Mixed'];
   const ICON_PEOPLE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 20a6.5 6.5 0 0 0-3-5.5"/></svg>';
   const ICON_BOOK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5V5a2 2 0 0 1 2-2h14v16H6a2 2 0 0 0-2 2v0a2 2 0 0 0 2 2h14"/></svg>';
   const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const plainText = (html) => new DOMParser().parseFromString(String(html || ''), 'text/html').body.textContent || '';
+  const safeImg = (u) => (/^https?:\/\//i.test(String(u || '')) ? String(u) : '');
+  const uniqNums = (xs) => [...new Set(xs.filter((x) => Number.isFinite(x) && x > 0))].sort((a, b) => a - b);
+
+  /** Crops an image file to a square JPEG (for entry photos). */
+  async function squareJpeg(file, size = 480) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('That file isn’t an image we can read.')); i.src = url; });
+      const s = Math.min(img.naturalWidth, img.naturalHeight); const cv = document.createElement('canvas'); cv.width = size; cv.height = size;
+      cv.getContext('2d').drawImage(img, (img.naturalWidth - s) / 2, (img.naturalHeight - s) / 2, s, s, 0, 0, size, size);
+      return await new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.85));
+    } finally { URL.revokeObjectURL(url); }
+  }
 
   const bible = {
     cache: {},
@@ -1935,13 +1987,22 @@
       bible.cache[novelId] = (data || []).map((e) => ({ ...e, aliases: e.aliases || [], details: e.details || {} }));
       return bible.cache[novelId];
     },
+    /** Entries without the style sheet. */
+    list: (all) => (all || []).filter((e) => e.kind !== 'style'),
+    style: (all) => (all || []).find((e) => e.kind === 'style') || null,
+    byId: (all, id) => (all || []).find((e) => e.id === id) || null,
     blank(novelId, kind) {
-      const used = new Set((bible.cache[novelId] || []).map((e) => e.color));
-      return { id: 'b_' + uid(), novel_id: novelId, kind, name: `New ${BIBLE_KIND[kind].one}`, aliases: [], role: '', details: {}, notes: '', first_chapter: null, reader_visible: false, reader_summary: '', visible_from: 1, color: BIBLE_COLORS.find((c) => !used.has(c)) || BIBLE_COLORS[0], created_at: now(), updated_at: now() };
+      const all = bible.cache[novelId] || [];
+      const used = new Set(all.map((e) => e.color));
+      const details = kind === 'timeline' ? { order: Math.max(0, ...all.filter((e) => e.kind === 'timeline').map((e) => +e.details?.order || 0)) + 1 } : {};
+      return { id: 'b_' + uid(), novel_id: novelId, kind, name: kind === 'style' ? 'Style sheet' : `New ${BIBLE_KIND[kind].one}`, aliases: [], role: '', details, notes: '', first_chapter: null, reader_visible: false, reader_summary: '', visible_from: 1, color: kind === 'style' ? '#17181c' : BIBLE_COLORS.find((c) => !used.has(c)) || BIBLE_COLORS[0], created_at: now(), updated_at: now() };
     },
     async save(e) {
       const row = { ...e, updated_at: now() };
-      await must(sb.from('bible_entries').upsert(row));
+      try { await must(sb.from('bible_entries').upsert(row)); } catch (err) {
+        if (NEW_KINDS.has(e.kind) && /check constraint|kind/i.test(err.message)) throw new Error('Terms, groups and the style sheet need story-bible-v2.sql. Run it once in the Supabase SQL Editor.');
+        throw err;
+      }
       const list = (bible.cache[e.novel_id] ||= []); const i = list.findIndex((x) => x.id === e.id);
       if (i >= 0) list[i] = row; else list.push(row);
       Object.assign(e, row); return row;
@@ -1949,6 +2010,12 @@
     async remove(e) {
       await must(sb.from('bible_entries').delete().eq('id', e.id));
       const list = bible.cache[e.novel_id] || []; const i = list.findIndex((x) => x.id === e.id); if (i >= 0) list.splice(i, 1);
+      // Drop connections other entries had to this one.
+      for (const o of list) {
+        const ls = o.details?.links; if (!Array.isArray(ls) || !ls.some((l) => l.to === e.id)) continue;
+        o.details = { ...o.details, links: ls.filter((l) => l.to !== e.id) };
+        bible.save(o).catch(noop);
+      }
     },
     async forReader(novelId, upto) {
       const { data, error } = await sb.rpc('reader_bible', { p_novel: novelId, p_upto: upto });
@@ -1959,21 +2026,69 @@
     mentioned(e, text) { return bible.names(e).some((n) => new RegExp(`(^|[^\\p{L}\\p{N}])${escRe(n)}(?=$|[^\\p{L}\\p{N}])`, 'iu').test(text)); },
     /** Chapter numbers (all chapters, drafts too) that mention the entry. */
     appearsIn(e, chapters) { return chapters.filter((c) => bible.mentioned(e, plainText(c.title + '\n' + c.content))).map((c) => c.chapter_number); },
+    /** Every connection touching this entry: ones it stores (out) and ones stored on others pointing at it (in). */
+    linksOf(e, all) {
+      const out = (e.details?.links || []).map((l, i) => ({ other: bible.byId(all, l.to), label: l.label, link: l, owner: e, index: i, dir: 'out' }));
+      const inc = [];
+      for (const o of bible.list(all)) {
+        if (o.id === e.id) continue;
+        (o.details?.links || []).forEach((l, i) => { if (l.to === e.id) inc.push({ other: o, label: l.back || l.label, link: l, owner: o, index: i, dir: 'in' }); });
+      }
+      return [...out, ...inc].filter((x) => x.other);
+    },
+    /** Reader stages, base first: the base is reader_summary from visible_from. */
+    stagesOf(e) {
+      const extra = (Array.isArray(e.details?.stages) ? e.details.stages : []).slice().sort((a, b) => (a.end ? 1e9 : +a.from || 0) - (b.end ? 1e9 : +b.from || 0));
+      return [{ from: e.visible_from || 1, text: e.reader_summary || '', base: true }, ...extra];
+    },
+    /** Threads: hint chapters = mentions found automatically + added by hand - hidden by hand. */
+    threadHints(e, chapters) {
+      const d = e.details || {}; const skip = new Set([e.first_chapter, d.resolved_in].filter(Boolean)); const off = new Set(d.hints_remove || []);
+      const auto = bible.appearsIn(e, chapters).filter((x) => !skip.has(x) && !off.has(x));
+      return { hints: uniqNums([...auto, ...(d.hints_add || []).filter((x) => !skip.has(x))]), hidden: uniqNums([...off]) };
+    },
+    isResolved: (e) => !!(e.details?.resolved || e.details?.resolved_in),
     /** Open threads not mentioned in the last 3+ chapters. */
     quiet(entries, chapters) {
       const latest = chapters.reduce((m, c) => Math.max(m, c.chapter_number), 0);
-      return entries.filter((e) => e.kind === 'thread' && !e.details.resolved).map((e) => {
-        const seen = bible.appearsIn(e, chapters); const last = Math.max(e.first_chapter || 0, ...seen, 0);
+      return entries.filter((e) => e.kind === 'thread' && !bible.isResolved(e)).map((e) => {
+        const { hints } = bible.threadHints(e, chapters); const last = Math.max(e.first_chapter || 0, ...hints, 0);
         return { e, last, gap: last ? latest - last : 0 };
       }).filter((x) => x.last && x.gap >= 3);
+    },
+    /** Timeline in story order (by details.order, then the chapter it's told in). */
+    timeline: (entries, mode = 'story') => entries.filter((e) => e.kind === 'timeline').sort((a, b) => mode === 'reading'
+      ? (a.first_chapter || 999) - (b.first_chapter || 999) || (+a.details.order || 999) - (+b.details.order || 999)
+      : (+a.details.order || 999) - (+b.details.order || 999) || (a.first_chapter || 999) - (b.first_chapter || 999)),
+    /** Style-sheet spelling slips in a piece of text: [{ wrong, right, count }]. */
+    spelling(style, text) {
+      const out = [];
+      for (const row of style?.details?.spell || []) {
+        const right = String(row.right || '').trim(); if (!right) continue;
+        for (const w of row.wrong || []) {
+          const wrong = String(w || '').trim(); if (wrong.length < 2 || wrong === right) continue;
+          const re = new RegExp(`(^|[^\\p{L}\\p{N}])(${escRe(wrong)})(?=$|[^\\p{L}\\p{N}])`, 'giu');
+          let count = 0; for (const m of text.matchAll(re)) if (m[2] !== right) count++;
+          if (count) out.push({ wrong, right, count });
+        }
+      }
+      return out;
     },
     facts(e) {
       const d = e.details || {};
       if (e.kind === 'character') return [d.appearance, d.voice].filter(Boolean).join(' · ');
+      if (e.kind === 'term') return [d.say ? `Say: ${d.say}` : '', d.facts].filter(Boolean).join(' · ');
       return d.facts || '';
     },
   };
-  const bibleAvatar = (e, size = '') => `<span class="b-av ${size}" style="background:${esc(e.color || '#17181c')}" aria-hidden="true">${e.kind === 'character' ? esc(initials(e.name)) : esc(BIBLE_KIND[e.kind].one.slice(0, 2).toUpperCase())}</span>`;
+  /** Round avatar: the entry's photo if it has one, else initials (characters) or a kind tag. Works for reader data too. */
+  const bibleAvatar = (e, size = '') => {
+    const img = safeImg(e.image || e.details?.image);
+    const tag = e.kind === 'character' ? initials(e.name) : (BIBLE_KIND[e.kind]?.one || 'entry').slice(0, 2).toUpperCase();
+    return `<span class="b-av ${size}" style="background:${esc(e.color || '#17181c')}" aria-hidden="true">${img ? `<img src="${esc(img)}" alt="" loading="lazy">` : esc(tag)}</span>`;
+  };
+  const chLabel = (chapters, num) => { const c = chapters.find((x) => x.chapter_number === num); return `Ch. ${num}${c && c.title ? ' · ' + esc(c.title.slice(0, 40)) : ''}`; };
+  const chOptions = (chapters, val, none) => `${none ? `<option value="">${esc(none)}</option>` : ''}${chapters.map((c) => `<option value="${c.chapter_number}" ${+val === c.chapter_number ? 'selected' : ''}>${chLabel(chapters, c.chapter_number)}</option>`).join('')}`;
 
   route('/studio/novel/:id/bible', async ({ app, params, query }) => {
     if (!requireAuth()) return;
@@ -1981,46 +2096,73 @@
     if (!n || n.author_id !== me.id) return notFound(app, 'That series is not in your Studio.');
     setTitle(`Story bible · ${n.title || 'Untitled series'}`);
     app.innerHTML = `<div class="bible"><p class="muted" style="padding:40px 0">Opening the story bible…</p></div>`;
-    let entries;
-    try { entries = await bible.load(n.id, true); } catch (err) {
+    let all;
+    try { all = await bible.load(n.id, true); } catch (err) {
       app.innerHTML = `<div class="bible"><div class="crumbs"><a href="#/studio">Studio</a> / <a href="#/studio/novel/${n.id}">${esc(n.title || 'Untitled series')}</a> / Story bible</div><div class="card"><h2>Story bible</h2><p>${esc(err.message)}</p></div></div>`;
       return;
     }
+    const items = () => bible.list(all);
     const chapters = api.novels.all(n.id);
-    const st = { kind: BIBLE_KIND[query.kind] ? query.kind : 'character', sel: query.e || null, q: '' };
-    if (st.sel) { const e = entries.find((x) => x.id === st.sel); if (e) st.kind = e.kind; else st.sel = null; }
-    if (!st.sel) st.sel = (entries.find((x) => x.kind === st.kind) || {}).id || null;
+    const st = { kind: BIBLE_KIND[query.kind] ? query.kind : 'character', sel: query.e || null, q: '', tlMode: 'story' };
+    if (st.sel) { const e = items().find((x) => x.id === st.sel); if (e) st.kind = e.kind; else st.sel = null; }
+    if (!st.sel) st.sel = (items().find((x) => x.kind === st.kind) || {}).id || null;
 
     app.innerHTML = `<div class="bible">
       <div class="crumbs"><a href="#/studio">Studio</a> / <a href="#/studio/novel/${n.id}">${esc(n.title || 'Untitled series')}</a> / Story bible</div>
       <header class="bible-head"><div><h1>Story bible</h1><p class="lead">Private notes on your characters, places and rules. Only you can see this. Mark an entry for readers to add it to their spoiler-safe “Who’s who” guide.</p></div>
-        <button class="btn btn-primary" id="bNew"></button></header>
+        <div class="bible-head-actions"><a class="btn btn-ghost" href="#/studio/novel/${n.id}/style">Style sheet</a><button class="btn btn-primary" id="bNew"></button></div></header>
       <div class="bible-cols">
         <nav class="bible-nav" id="bNav" aria-label="Bible sections"></nav>
-        <section class="bible-list" aria-label="Entries"><label class="sr-only" for="bSearch">Search the bible</label><input class="input" id="bSearch" type="search" placeholder="Search names, aliases, notes"><div id="bQuiet"></div><div class="bible-grid" id="bGrid"></div></section>
+        <section class="bible-list" aria-label="Entries"><label class="sr-only" for="bSearch">Search the bible</label><input class="input" id="bSearch" type="search" placeholder="Search names, aliases, notes"><div id="bTools"></div><div class="bible-grid" id="bGrid"></div></section>
         <section class="bible-edit card" id="bEdit" aria-label="Entry"></section>
       </div></div>`;
 
     const visible = () => {
       const q = st.q.trim().toLowerCase();
-      return entries.filter((e) => (q ? [e.name, e.role, e.notes, ...(e.aliases || []), ...Object.values(e.details || {}).map(String)].join(' ').toLowerCase().includes(q) : e.kind === st.kind))
-        .sort((a, b) => (a.first_chapter || 999) - (b.first_chapter || 999) || a.name.localeCompare(b.name));
+      if (q) return items().filter((e) => [e.name, e.role, e.notes, ...(e.aliases || []), ...Object.values(e.details || {}).filter((v) => typeof v === 'string')].join(' ').toLowerCase().includes(q)).sort((a, b) => a.name.localeCompare(b.name));
+      if (st.kind === 'timeline') return bible.timeline(items(), st.tlMode);
+      return items().filter((e) => e.kind === st.kind).sort((a, b) => (a.first_chapter || 999) - (b.first_chapter || 999) || a.name.localeCompare(b.name));
     };
-    const quiet = () => bible.quiet(entries, chapters);
+    const quiet = () => bible.quiet(items(), chapters);
 
     function paintNav() {
       const quietIds = new Set(quiet().map((x) => x.e.id));
-      $('#bNav').innerHTML = BIBLE_KINDS.map((x) => { const count = entries.filter((e) => e.kind === x.k).length; const warn = x.k === 'thread' && quietIds.size; return `<button type="button" data-kind="${x.k}" aria-pressed="${!st.q && st.kind === x.k}"><span>${x.label}</span><span class="c">${warn ? `<span class="b-dot" title="${quietIds.size} quiet"></span>` : ''}${count}</span></button>`; }).join('')
-        + '<p class="bible-tip"><b>Open threads</b> are promises you made the reader, like a locked door or a stranger’s name. The bible tells you when one has gone quiet for 3 chapters.</p>';
+      $('#bNav').innerHTML = BIBLE_KINDS.map((x) => { const count = items().filter((e) => e.kind === x.k).length; const warn = x.k === 'thread' && quietIds.size; return `<button type="button" data-kind="${x.k}" aria-pressed="${!st.q && st.kind === x.k}"><span>${x.label}</span><span class="c">${warn ? `<span class="b-dot" title="${quietIds.size} quiet"></span>` : ''}${count}</span></button>`; }).join('')
+        + '<p class="bible-tip"><b>Open threads</b> are promises you made the reader, like a locked door or a stranger’s name. The bible tells you when one has gone quiet for 3 chapters.</p>'
+        + '<p class="bible-tip"><b>Connections</b> link entries together. Add one on either side and both pages show it.</p>';
       $('#bNew').textContent = `+ New ${BIBLE_KIND[st.kind].one}`;
     }
+
+    const trackRow = (e, gap) => {
+      const d = e.details || {}; const { hints } = bible.threadHints(e, chapters); const done = bible.isResolved(e);
+      const chip = (cls, txt) => `<span class="tr-chip ${cls}">${txt}</span><span class="tr-line ${done ? 'done' : ''}" aria-hidden="true"></span>`;
+      const steps = [e.first_chapter ? chip('plant', `Planted Ch. ${e.first_chapter}`) : chip('plant none', 'Not planted yet'), ...hints.map((h) => chip('hint', `Hint Ch. ${h}`))].join('');
+      const end = done ? `<span class="tr-chip paid">${d.resolved_in ? `Paid off Ch. ${d.resolved_in}` : 'Paid off'}</span>` : '<span class="tr-chip open">Not paid off</span>';
+      return `<button type="button" class="b-track ${done ? 'is-done' : ''}" data-sel="${e.id}" aria-pressed="${e.id === st.sel}">
+        <span class="tr-top"><b>${esc(e.role || e.name)}</b>${gap ? `<span class="b-flag">Quiet for ${gap} chapters</span>` : done ? '<span class="b-ok">✓ Resolved</span>' : '<span class="muted xs">Active</span>'}</span>
+        ${e.role ? `<span class="tr-name">${esc(e.name)}</span>` : ''}
+        <span class="tr-steps">${steps}${end}</span></button>`;
+    };
+
     function paintList() {
       const list = visible(); const quietMap = new Map(quiet().map((x) => [x.e.id, x.gap]));
-      $('#bQuiet').innerHTML = !st.q && st.kind === 'thread' && quietMap.size ? `<div class="bible-warn" role="status">${quietMap.size === 1 ? '1 thread has' : quietMap.size + ' threads have'} gone quiet. Readers may have forgotten, or think you did.</div>` : '';
-      $('#bGrid').innerHTML = list.map((e) => `<button type="button" class="b-card" data-sel="${e.id}" aria-pressed="${e.id === st.sel}">
-          ${bibleAvatar(e)}<span class="b-card-t"><b>${esc(e.name)}</b><span>${esc(e.role || BIBLE_KIND[e.kind].label)}${e.first_chapter ? ` · Ch. ${e.first_chapter}` : ''}</span>
-          ${quietMap.has(e.id) ? `<span class="b-flag">Quiet for ${quietMap.get(e.id)} chapters</span>` : ''}${e.kind === 'thread' && e.details.resolved ? '<span class="b-ok">Resolved</span>' : ''}${e.reader_visible ? `<span class="b-eye">Readers see from Ch. ${e.visible_from}</span>` : ''}</span></button>`).join('')
-        || `<div class="b-empty">${st.q ? 'Nothing matches that search.' : `No ${BIBLE_KIND[st.kind].label.toLowerCase()} yet. Add your first with the button above.`}</div>`;
+      const tools = $('#bTools');
+      if (!st.q && st.kind === 'thread') {
+        const open = list.filter((e) => !bible.isResolved(e)).length;
+        tools.innerHTML = `${quietMap.size ? `<div class="bible-warn" role="status">${quietMap.size === 1 ? '1 thread has' : quietMap.size + ' threads have'} gone quiet. Readers may have forgotten, or think you did.</div>` : ''}${list.length ? `<p class="b-sum">${open} open · ${list.length - open} resolved</p>` : ''}`;
+      } else if (!st.q && st.kind === 'timeline') {
+        tools.innerHTML = `<div class="b-seg" role="group" aria-label="Sort the timeline"><button type="button" data-tl="story" aria-pressed="${st.tlMode === 'story'}">Story order</button><button type="button" data-tl="reading" aria-pressed="${st.tlMode === 'reading'}">Reading order</button></div><p class="b-sum">${st.tlMode === 'story' ? 'The order things really happened. Move events earlier or later in the editor.' : 'The order readers find out. Spot flashbacks and time jumps.'}</p>`;
+      } else tools.innerHTML = '';
+      const grid = $('#bGrid'); grid.classList.toggle('is-rows', !st.q && (st.kind === 'thread' || st.kind === 'timeline'));
+      if (!st.q && st.kind === 'thread') { grid.innerHTML = list.map((e) => trackRow(e, quietMap.get(e.id))).join('') || `<div class="b-empty">No open threads yet. Add your first with the button above.</div>`; return; }
+      grid.innerHTML = list.map((e, i) => {
+        const tl = e.kind === 'timeline';
+        const sub = tl ? `${e.role ? esc(e.role) : 'When? Not set'}${e.first_chapter ? ` · Told in Ch. ${e.first_chapter}` : ''}` : `${esc(e.role || BIBLE_KIND[e.kind].label)}${e.first_chapter ? ` · Ch. ${e.first_chapter}` : ''}`;
+        const stages = e.reader_visible ? bible.stagesOf(e).filter((s) => s.text || s.base).length : 0;
+        return `<button type="button" class="b-card" data-sel="${e.id}" aria-pressed="${e.id === st.sel}">
+          ${tl && !st.q && st.tlMode === 'story' ? `<span class="b-num" aria-hidden="true">${i + 1}</span>` : bibleAvatar(e)}<span class="b-card-t"><b>${esc(e.name)}</b><span>${sub}</span>
+          ${quietMap.has(e.id) ? `<span class="b-flag">Quiet for ${quietMap.get(e.id)} chapters</span>` : ''}${e.kind === 'thread' && bible.isResolved(e) ? '<span class="b-ok">Resolved</span>' : ''}${e.reader_visible ? `<span class="b-eye">Readers see from Ch. ${e.visible_from}${stages > 1 ? ` · ${stages} stages` : ''}</span>` : ''}</span></button>`;
+      }).join('') || `<div class="b-empty">${st.q ? 'Nothing matches that search.' : `No ${BIBLE_KIND[st.kind].label.toLowerCase()} yet. Add your first with the button above.`}</div>`;
     }
 
     let saveTimer = null; let pending = null;
@@ -2028,36 +2170,82 @@
       clearTimeout(saveTimer); if (!pending) return;
       const e = pending; pending = null; const s = $('#bState');
       if (s) s.textContent = 'Saving…';
-      try { await bible.save(e); if (s && !pending) s.textContent = '✓ Saved'; } catch (err) { pending = e; if (s) s.textContent = 'Couldn’t save. Retrying…'; saveTimer = setTimeout(flush, 5000); }
+      try { await bible.save(e); if (s && !pending) s.textContent = '✓ Saved'; } catch (err) { pending = e; if (s) s.textContent = /story-bible-v2/.test(err.message) ? err.message : 'Couldn’t save. Retrying…'; saveTimer = setTimeout(flush, 5000); }
     }
     const queueSave = (e) => { pending = e; const s = $('#bState'); if (s) s.textContent = 'Editing…'; clearTimeout(saveTimer); saveTimer = setTimeout(flush, 900); };
+    /** Saves an entry other than the one open in the editor (a connection's other side, a timeline neighbour). */
+    const saveOther = async (o) => { try { await bible.save(o); } catch (err) { toast(err.message); } };
 
     function paintEdit() {
-      const e = entries.find((x) => x.id === st.sel); const box = $('#bEdit');
+      const e = items().find((x) => x.id === st.sel); const box = $('#bEdit');
       if (!e) { box.innerHTML = `<div class="b-empty">${ICON_BOOK}<p>Pick an entry to see it here, or start a new one.</p></div>`; return; }
       const K = BIBLE_KIND[e.kind]; const d = e.details;
       const seen = bible.appearsIn(e, chapters);
-      const chOpts = (val, none) => `${none ? `<option value="">${none}</option>` : ''}${chapters.map((c) => `<option value="${c.chapter_number}" ${+val === c.chapter_number ? 'selected' : ''}>Ch. ${c.chapter_number}${c.title ? ' · ' + esc(c.title.slice(0, 40)) : ''}</option>`).join('')}`;
-      const area = (id, label, val, ph, rows = 2) => `<div class="field"><label for="${id}">${label}</label><textarea class="textarea" id="${id}" rows="${rows}" maxlength="600" placeholder="${esc(ph)}">${esc(val || '')}</textarea></div>`;
+      const area = (id, label, val, ph, rows = 2, max = 600) => `<div class="field"><label for="${id}">${label}</label><textarea class="textarea" id="${id}" rows="${rows}" maxlength="${max}" placeholder="${esc(ph)}">${esc(val || '')}</textarea></div>`;
+      const firstLabel = e.kind === 'thread' ? 'Planted in' : e.kind === 'timeline' ? 'Told in' : 'First appears';
+      const links = bible.linksOf(e, all);
+      const stages = bible.stagesOf(e);
+      const linkMeta = (x) => x.link.hide ? '<span class="b-priv">Private link</span>'
+        : !(e.reader_visible && x.other.reader_visible) ? '<span class="muted">Not shown to readers</span>'
+        : `<span class="muted">Readers see from Ch. ${Math.max(e.visible_from || 1, x.other.visible_from || 1, +x.link.from || 0)}</span>`;
+      const otherOpts = items().filter((o) => o.id !== e.id).sort((a, b) => a.name.localeCompare(b.name)).map((o) => `<option value="${o.id}">${esc(o.name)} (${esc(BIBLE_KIND[o.kind].one)})</option>`).join('');
+      const tlList = e.kind === 'timeline' ? bible.timeline(items()) : [];
+      const tlPos = tlList.findIndex((x) => x.id === e.id);
+      const th = e.kind === 'thread' ? bible.threadHints(e, chapters) : null;
+
       box.innerHTML = `<form id="bForm" autocomplete="off">
-        <div class="b-edit-head">${bibleAvatar(e, 'lg')}<div style="flex:1;min-width:0"><label class="sr-only" for="bName">Name</label><input class="b-name" id="bName" value="${esc(e.name)}" maxlength="80" required><div class="muted small">${esc(K.label.replace(/s$/, ''))}<span class="b-state" id="bState" aria-live="polite"></span></div></div></div>
+        <div class="b-edit-head">${bibleAvatar(e, 'lg')}<div style="flex:1;min-width:0"><label class="sr-only" for="bName">Name</label><input class="b-name" id="bName" value="${esc(e.name)}" maxlength="80" required><div class="muted small">${esc(K.label.replace(/s$/, ''))}<span class="b-state" id="bState" aria-live="polite"></span></div>
+          <div class="b-photo" data-noread><label class="btn btn-ghost btn-sm" for="bPhoto">${d.image ? 'Change photo' : 'Add photo'}</label><input type="file" id="bPhoto" accept="image/*" class="sr-only">${d.image ? '<button type="button" class="btn btn-ghost btn-sm" id="bPhotoX">Remove</button>' : ''}</div></div></div>
         <div class="field"><label for="bAlias">Also called <span class="muted">(comma separated)</span></label><input class="input" id="bAlias" value="${esc((e.aliases || []).join(', '))}" placeholder="Nicknames, titles, what others call it"><span class="hint">Used to spot it in your chapters.</span></div>
         <div class="field"><label for="bRole">${K.roleLabel}</label><input class="input" id="bRole" value="${esc(e.role)}" maxlength="120" placeholder="${esc(K.rolePh)}"></div>
         ${e.kind === 'character'
-          ? area('bLook', 'Appearance', d.appearance, 'Eye colour, scars, what they always wear') + area('bWants', 'What they want', d.wants, 'The thing they’d cross the world for') + area('bVoice', 'Voice', d.voice, 'How they talk. Short sentences? Never swears?') + area('bKnows', 'What they know (and don’t)', d.knows, 'Secrets, and what they haven’t found out yet')
-          : area('bFacts', 'Key facts', d.facts, 'The details you must keep consistent', 4)}
-        ${e.kind === 'thread' ? `<label class="b-check"><input type="checkbox" id="bResolved" ${d.resolved ? 'checked' : ''}> Resolved in the story</label>` : ''}
+          ? area('bLook', 'Appearance', d.appearance, 'Eye colour, scars, what they always wear') + area('bWants', 'What they want', d.wants, 'The thing they’d cross the world for') + area('bVoice', 'Voice', d.voice, 'How they talk. Short sentences? Never swears?') + area('bKnows', 'What they know (and don’t)', d.knows, 'Secrets, and what they haven’t found out yet') + area('bArc', 'Backstory &amp; arc', d.arc, 'Where they start, what changes them, where they end up', 3, 2000)
+          : e.kind === 'term'
+            ? `<div class="row" style="gap:14px;align-items:start"><div class="field" style="flex:1"><label for="bSource">Where the word comes from</label><select class="select" id="bSource"><option value="">Not set</option>${TERM_SOURCES.map((s) => `<option ${d.source === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></div>
+               <div class="field" style="flex:1"><label for="bSay">Pronunciation <span class="muted">(optional)</span></label><input class="input" id="bSay" value="${esc(d.say || '')}" maxlength="60" placeholder="KAY-lor"><span class="hint">Readers see this next to the word.</span></div></div>`
+              + area('bFacts', 'Full meaning and how it’s used', d.facts, 'Who says it, when, and what it really means', 4)
+            : area('bFacts', 'Key facts', d.facts, 'The details you must keep consistent', 4)}
+        ${e.kind === 'thread' ? `<div class="row" style="gap:14px;align-items:end"><label class="b-check" style="flex:1"><input type="checkbox" id="bResolved" ${bible.isResolved(e) ? 'checked' : ''}> Resolved in the story</label>
+            <div class="field" style="flex:1" ${bible.isResolved(e) ? '' : 'hidden'} id="bResWrap"><label for="bResIn">Paid off in</label><select class="select" id="bResIn">${chOptions(chapters, d.resolved_in, 'Not sure')}</select></div></div>` : ''}
         <div class="row" style="gap:14px;align-items:start">
-          <div class="field" style="flex:1"><label for="bFirst">First appears</label><select class="select" id="bFirst">${chOpts(e.first_chapter, 'Not yet')}</select></div>
+          <div class="field" style="flex:1"><label for="bFirst">${firstLabel}</label><select class="select" id="bFirst">${chOptions(chapters, e.first_chapter, 'Not yet')}</select></div>
           <div class="field" style="flex:1"><span class="lbl">Colour</span><div class="b-swatches" id="bColors">${BIBLE_COLORS.map((c) => `<button type="button" data-c="${c}" style="background:${c}" aria-label="Colour ${c}" aria-pressed="${e.color === c}"></button>`).join('')}</div></div>
         </div>
-        <div class="b-seen"><span class="lbl">Mentioned in</span>${seen.length ? seen.map((num) => { const c = chapters.find((x) => x.chapter_number === num); return `<a class="chip" href="#/studio/novel/${n.id}/ch/${c.id}">Ch. ${num}</a>`; }).join('') : '<span class="muted small">No chapters yet</span>'}</div>
-        ${area('bNotes', 'Private notes', e.notes, 'Plans, twists, things to remember. Never shown to readers.', 4).replace('maxlength="600"', 'maxlength="4000"')}
+        ${e.kind === 'timeline' ? `<div class="b-order" data-noread><span class="lbl">Story order</span><span class="small">Event ${tlPos + 1} of ${tlList.length}</span><button type="button" class="btn btn-ghost btn-sm" data-move="-1" ${tlPos <= 0 ? 'disabled' : ''}>↑ Earlier</button><button type="button" class="btn btn-ghost btn-sm" data-move="1" ${tlPos >= tlList.length - 1 ? 'disabled' : ''}>↓ Later</button></div>` : ''}
+        ${th ? `<div class="b-seen" data-noread><span class="lbl">Hinted in</span>${th.hints.map((h) => `<button type="button" class="chip b-hint" data-hint-off="${h}" title="Remove this hint">Ch. ${h} <span aria-hidden="true">×</span><span class="sr-only">remove</span></button>`).join('') || '<span class="muted small">No hints yet</span>'}
+            <label class="sr-only" for="bHintAdd">Add a hint chapter</label><select class="select b-hint-add" id="bHintAdd"><option value="">+ Add a hint</option>${chapters.filter((c) => !th.hints.includes(c.chapter_number)).map((c) => `<option value="${c.chapter_number}">Ch. ${c.chapter_number}</option>`).join('')}</select>
+            ${th.hidden.length ? `<span class="muted small">Hidden: ${th.hidden.map((h) => `<button type="button" class="b-linkbtn" data-hint-on="${h}">Ch. ${h}</button>`).join(', ')}</span>` : ''}
+            <span class="hint" style="width:100%">Found automatically when a chapter names the thread or one of its aliases.</span></div>`
+          : `<div class="b-seen"><span class="lbl">Mentioned in</span>${seen.length ? seen.map((num) => { const c = chapters.find((x) => x.chapter_number === num); return `<a class="chip" href="#/studio/novel/${n.id}/ch/${c.id}">Ch. ${num}</a>`; }).join('') : '<span class="muted small">No chapters yet</span>'}</div>`}
+
+        <section class="b-links" data-noread aria-labelledby="bLinksH">
+          <div class="b-links-head"><h3 id="bLinksH">Connections</h3></div>
+          <ul class="b-link-list">${links.map((x, i) => `<li>${`<span class="b-link-l">${esc(x.label)}</span>`}${bibleAvatar(x.other, 'sm')}<button type="button" class="b-link-go" data-go="${x.other.id}">${esc(x.other.name)}</button>${linkMeta(x)}<button type="button" class="b-link-x" data-unlink="${i}" aria-label="Remove link to ${esc(x.other.name)}">×</button></li>`).join('') || '<li class="b-link-none">Nothing linked yet. Link people, places and groups so both pages show it.</li>'}</ul>
+          ${otherOpts ? `<details class="b-link-add" id="bLinkAdd"><summary>+ Link an entry</summary>
+            <div class="b-link-form">
+              <div class="field"><label for="lkType">${esc(e.name)} is…</label><select class="select" id="lkType">${LINK_TYPES.map((t) => `<option value="${t.k}">${esc(t.label)}</option>`).join('')}</select></div>
+              <div class="field"><label for="lkTo">…this entry</label><select class="select" id="lkTo">${otherOpts}</select></div>
+              <div class="field" id="lkCustom" hidden><label for="lkLabel">Your own words</label><input class="input" id="lkLabel" maxlength="40" placeholder="Saved the life of"><label for="lkBack" class="sr-only">How the other one sees it</label><input class="input" id="lkBack" maxlength="40" placeholder="The other way round: Was saved by" style="margin-top:6px"></div>
+              <div class="field"><label for="lkFrom">Readers see the link</label><select class="select" id="lkFrom"><option value="">As soon as both are shown</option>${chapters.map((c) => `<option value="${c.chapter_number}">From Ch. ${c.chapter_number}</option>`).join('')}</select></div>
+              <label class="b-check"><input type="checkbox" id="lkHide"> Keep this link private</label>
+              <button type="button" class="btn btn-sm" id="lkAdd">Add link</button>
+            </div></details>` : ''}
+        </section>
+
+        ${area('bNotes', 'Private notes', e.notes, 'Plans, twists, things to remember. Never shown to readers.', 4, 4000)}
         <fieldset class="b-reader"><legend>Readers’ “Who’s who” guide</legend>
           <label class="b-check"><input type="checkbox" id="bVis" ${e.reader_visible ? 'checked' : ''}> Show this entry to readers</label>
           <div id="bVisFields" ${e.reader_visible ? '' : 'hidden'}>
-            <div class="field"><label for="bSum">What readers see</label><textarea class="textarea" id="bSum" rows="2" maxlength="300" placeholder="Write it so it spoils nothing up to that chapter.">${esc(e.reader_summary)}</textarea></div>
-            <div class="field"><label for="bFrom">Show from</label><select class="select" id="bFrom">${chapters.length ? chOpts(e.visible_from) : '<option value="1">Ch. 1</option>'}</select><span class="hint">Readers only see it once they reach this chapter. Your private notes are never shown.</span></div>
+            <p class="hint" style="margin:0 0 10px">What readers see can change as the story goes. They only ever see the latest stage they’ve reached, so a twist stays hidden until its chapter.</p>
+            <ol class="b-stages">
+              <li class="b-stage"><div class="field"><label for="bFrom">Show from</label><select class="select" id="bFrom">${chapters.length ? chOptions(chapters, e.visible_from) : '<option value="1">Ch. 1</option>'}</select></div>
+                <div class="field"><label for="bSum">What readers see</label><textarea class="textarea" id="bSum" rows="2" maxlength="300" placeholder="Write it so it spoils nothing up to that chapter.">${esc(e.reader_summary)}</textarea></div></li>
+              ${stages.slice(1).map((s, i) => `<li class="b-stage" data-stage="${i}"><div class="field"><label for="bStF${i}">Then from</label><select class="select" id="bStF${i}">${chOptions(chapters, s.end ? '' : s.from)}<option value="end" ${s.end ? 'selected' : ''}>After the last chapter</option></select></div>
+                <div class="field"><label for="bStT${i}">${s.end ? 'Where they ended up' : 'Readers now see'}</label><textarea class="textarea" id="bStT${i}" rows="2" maxlength="300" placeholder="${s.end ? 'Only readers who finished a completed series see this.' : 'Replaces the stage before it from this chapter on.'}">${esc(s.text || '')}</textarea></div>
+                <button type="button" class="b-link-x" data-unstage="${i}" aria-label="Remove this stage" data-noread>×</button></li>`).join('')}
+            </ol>
+            <button type="button" class="btn btn-ghost btn-sm" id="bAddStage" data-noread>+ Add a stage</button>
+            <span class="hint">Your private notes are never shown.</span>
           </div></fieldset>
         <div class="row between"><button type="button" class="btn btn-ghost btn-sm" id="bDel">Delete</button><button type="button" class="btn btn-sm" id="bDone">Done</button></div>
       </form>`;
@@ -2067,25 +2255,112 @@
         const name = $('#bName').value.trim();
         e.name = name || e.name; e.role = $('#bRole').value.trim();
         e.aliases = $('#bAlias').value.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 12);
-        e.details = e.kind === 'character'
-          ? { appearance: $('#bLook').value.trim(), wants: $('#bWants').value.trim(), voice: $('#bVoice').value.trim(), knows: $('#bKnows').value.trim() }
-          : { facts: $('#bFacts').value.trim(), ...(e.kind === 'thread' ? { resolved: $('#bResolved').checked } : {}) };
+        const keep = e.details || {};
+        const own = e.kind === 'character'
+          ? { appearance: $('#bLook').value.trim(), wants: $('#bWants').value.trim(), voice: $('#bVoice').value.trim(), knows: $('#bKnows').value.trim(), arc: $('#bArc').value.trim() }
+          : e.kind === 'term'
+            ? { facts: $('#bFacts').value.trim(), source: $('#bSource').value, say: $('#bSay').value.trim() }
+            : { facts: $('#bFacts').value.trim() };
+        if (e.kind === 'thread') { own.resolved = $('#bResolved').checked; own.resolved_in = own.resolved && $('#bResIn').value ? +$('#bResIn').value : null; }
+        const extra = $$('[data-stage]', f).map((li) => { const i = li.dataset.stage; const v = $(`#bStF${i}`).value; const text = $(`#bStT${i}`).value.trim(); return v === 'end' ? { end: true, text } : { from: +v || e.visible_from || 1, text }; });
+        e.details = { ...keep, ...own, stages: extra };
         e.first_chapter = $('#bFirst').value ? +$('#bFirst').value : null;
         e.notes = $('#bNotes').value.trim();
         e.reader_visible = $('#bVis').checked; e.reader_summary = $('#bSum').value.trim(); e.visible_from = +$('#bFrom').value || 1;
         if (e.reader_visible && e.first_chapter && e.visible_from < e.first_chapter && !f.dataset.fromTouched) { e.visible_from = e.first_chapter; $('#bFrom').value = String(e.first_chapter); }
       };
-      const changed = () => { read(); queueSave(e); paintList(); paintNav(); box.querySelector('.b-av').outerHTML = bibleAvatar(e, 'lg'); };
+      const changed = (ev) => {
+        if (ev && ev.target && ev.target.closest('[data-noread]') && !ev.target.closest('.b-stage')) return;
+        read(); queueSave(e); paintList(); paintNav(); box.querySelector('.b-edit-head .b-av').outerHTML = bibleAvatar(e, 'lg');
+      };
+      /** Saves now and repaints the editor (for structural changes: stages, links, hints). Call read() first. */
+      const commit = async () => { queueSave(e); await flush(); paintList(); paintNav(); paintEdit(); };
       f.addEventListener('input', changed); f.addEventListener('change', changed);
       $('#bFrom').addEventListener('change', () => { f.dataset.fromTouched = '1'; });
       $('#bVis').addEventListener('change', () => { $('#bVisFields').hidden = !$('#bVis').checked; });
+      if (e.kind === 'thread') $('#bResolved').addEventListener('change', () => { $('#bResWrap').hidden = !$('#bResolved').checked; });
       $('#bColors').addEventListener('click', (ev) => { const b = ev.target.closest('[data-c]'); if (!b) return; e.color = b.dataset.c; $$('button', $('#bColors')).forEach((x) => x.setAttribute('aria-pressed', x === b)); changed(); });
+
+      // Photo
+      $('#bPhoto').addEventListener('change', async (ev) => {
+        const file = ev.target.files?.[0]; if (!file) return;
+        const s = $('#bState'); if (s) s.textContent = 'Uploading photo…';
+        try {
+          const blob = await squareJpeg(file); const old = e.details.image;
+          const url = await api.covers.upload(me.id, 'bible-' + e.id, blob);
+          read(); e.details = { ...e.details, image: url }; queueSave(e); await flush();
+          if (old) api.covers.remove(old);
+          paintList(); paintEdit(); toast('Photo added');
+        } catch (err) { toast(err.message); if (s) s.textContent = ''; }
+      });
+      $('#bPhotoX')?.addEventListener('click', async () => {
+        const old = e.details.image; read(); const { image, ...rest } = e.details; e.details = rest; queueSave(e); await flush();
+        if (old) api.covers.remove(old); paintList(); paintEdit();
+      });
+
+      // Reveal stages
+      $('#bAddStage').addEventListener('click', async () => {
+        read();
+        const last = bible.stagesOf(e).filter((s) => !s.end).pop();
+        const next = chapters.find((c) => c.chapter_number > (+last.from || 1)) || chapters[chapters.length - 1];
+        e.details.stages = [...e.details.stages, { from: next ? next.chapter_number : (+last.from || 1) + 1, text: '' }];
+        await commit(); $$('.b-stage textarea', box).pop()?.focus();
+      });
+      box.onclick = async (ev) => {
+        const un = ev.target.closest('[data-unstage]'); if (un) { read(); e.details.stages = e.details.stages.filter((_, i) => i !== +un.dataset.unstage); await commit(); return; }
+        const go = ev.target.closest('[data-go]'); if (go) { const o = items().find((x) => x.id === go.dataset.go); if (o) { await flush(); st.kind = o.kind; st.q = ''; $('#bSearch').value = ''; paintNav(); select(o.id); } return; }
+        const ul = ev.target.closest('[data-unlink]'); if (ul) {
+          const x = links[+ul.dataset.unlink]; if (!x) return;
+          read();
+          if (x.owner.id === e.id) { e.details.links = (e.details.links || []).filter((_, i) => i !== x.index); await commit(); }
+          else { x.owner.details = { ...x.owner.details, links: x.owner.details.links.filter((_, i) => i !== x.index) }; await saveOther(x.owner); await commit(); }
+          toast('Link removed'); return;
+        }
+        const off = ev.target.closest('[data-hint-off]'); if (off) {
+          const h = +off.dataset.hintOff; read(); const dd = e.details;
+          dd.hints_add = (dd.hints_add || []).filter((x) => x !== h);
+          if (bible.appearsIn(e, chapters).includes(h)) dd.hints_remove = uniqNums([...(dd.hints_remove || []), h]);
+          await commit(); return;
+        }
+        const on = ev.target.closest('[data-hint-on]'); if (on) { read(); e.details.hints_remove = (e.details.hints_remove || []).filter((x) => x !== +on.dataset.hintOn); await commit(); return; }
+        const mv = ev.target.closest('[data-move]'); if (mv) {
+          await flush(); const list = bible.timeline(items()); const i = list.findIndex((x) => x.id === e.id); const j = i + +mv.dataset.move;
+          if (i < 0 || j < 0 || j >= list.length) return;
+          [list[i], list[j]] = [list[j], list[i]];
+          const changedOnes = []; list.forEach((x, k) => { if (+x.details.order !== k + 1) { x.details = { ...x.details, order: k + 1 }; changedOnes.push(x); } });
+          await Promise.all(changedOnes.map((x) => (x.id === e.id ? bible.save(x) : saveOther(x)))).catch((err) => toast(err.message));
+          paintList(); paintEdit();
+        }
+      };
+      $('#bHintAdd')?.addEventListener('change', async (ev) => {
+        const h = +ev.target.value; if (!h) return; read(); const dd = e.details;
+        dd.hints_remove = (dd.hints_remove || []).filter((x) => x !== h);
+        if (!bible.appearsIn(e, chapters).includes(h)) dd.hints_add = uniqNums([...(dd.hints_add || []), h]);
+        await commit();
+      });
+
+      // Connections
+      const lkType = $('#lkType');
+      lkType?.addEventListener('change', () => { $('#lkCustom').hidden = lkType.value !== 'custom'; });
+      $('#lkAdd')?.addEventListener('click', async () => {
+        const t = LINK_TYPE[lkType.value]; const to = $('#lkTo').value; if (!t || !to) return;
+        const label = t.k === 'custom' ? $('#lkLabel').value.trim() : t.label;
+        if (!label) { toast('Write how they’re connected first.'); $('#lkLabel').focus(); return; }
+        const back = t.k === 'custom' ? ($('#lkBack').value.trim() || label) : t.back;
+        if ((e.details.links || []).some((l) => l.to === to && l.label === label)) { toast('That link is already there.'); return; }
+        read();
+        e.details.links = [...(e.details.links || []), { to, rel: t.k, label, back, hide: $('#lkHide').checked, from: $('#lkFrom').value ? +$('#lkFrom').value : null }].slice(0, 40);
+        await commit(); $('#bLinkAdd')?.setAttribute('open', '');
+      });
+
       $('#bDone').addEventListener('click', async () => { await flush(); toast('Saved'); });
       $('#bDel').addEventListener('click', async () => {
-        if (!(await askConfirm(`“${e.name}” will be removed from your story bible.`, { title: 'Delete this entry?', ok: 'Delete', danger: true }))) return;
+        if (!(await askConfirm(`“${e.name}” will be removed from your story bible, along with its connections.`, { title: 'Delete this entry?', ok: 'Delete', danger: true }))) return;
         clearTimeout(saveTimer); pending = null;
+        const img = e.details.image;
         try { await bible.remove(e); } catch (err) { toast(err.message); return; }
-        entries = bible.cache[n.id]; st.sel = (entries.find((x) => x.kind === st.kind) || {}).id || null;
+        if (img) api.covers.remove(img);
+        all = bible.cache[n.id]; st.sel = (items().find((x) => x.kind === st.kind) || {}).id || null;
         paintNav(); paintList(); paintEdit(); toast('Entry deleted');
       });
     }
@@ -2094,17 +2369,19 @@
     $('#bNav').addEventListener('click', async (ev) => {
       const b = ev.target.closest('[data-kind]'); if (!b) return;
       await flush(); st.kind = b.dataset.kind; st.q = ''; $('#bSearch').value = '';
-      st.sel = (entries.find((x) => x.kind === st.kind) || {}).id || null;
+      st.sel = (items().find((x) => x.kind === st.kind) || {}).id || null;
       history.replaceState(null, '', `#/studio/novel/${n.id}/bible?kind=${st.kind}`);
       paintNav(); paintList(); paintEdit();
     });
     $('#bGrid').addEventListener('click', (ev) => { const b = ev.target.closest('[data-sel]'); if (b) select(b.dataset.sel); });
+    $('#bTools').addEventListener('click', (ev) => { const b = ev.target.closest('[data-tl]'); if (b) { st.tlMode = b.dataset.tl; paintList(); } });
     $('#bSearch').addEventListener('input', (ev) => { st.q = ev.target.value; paintNav(); paintList(); });
     $('#bNew').addEventListener('click', async () => {
       await flush();
       const e = bible.blank(n.id, st.kind);
       try { await bible.save(e); } catch (err) { toast(err.message); return; }
-      entries = bible.cache[n.id]; st.q = ''; $('#bSearch').value = '';
+      all = bible.cache[n.id]; st.q = ''; $('#bSearch').value = '';
+      if (st.kind === 'timeline') st.tlMode = 'story';
       await select(e.id); paintNav();
       const name = $('#bName'); name.focus(); name.select();
     });
@@ -2117,35 +2394,118 @@
     cleanup = () => { document.removeEventListener('keydown', onKey); window.onbeforeunload = null; flush(); };
   });
 
-  /* Bible drawer for the chapter editor: shows who and what this chapter mentions. */
+  /* Style sheet: one page of decisions for the whole series (POV, tense, tone, hard rules, spellings). Private. */
+  route('/studio/novel/:id/style', async ({ app, params }) => {
+    if (!requireAuth()) return;
+    const me = auth.current(); const n = api.novels.byId(params.id);
+    if (!n || n.author_id !== me.id) return notFound(app, 'That series is not in your Studio.');
+    setTitle(`Style sheet · ${n.title || 'Untitled series'}`);
+    const crumbs = `<div class="crumbs"><a href="#/studio">Studio</a> / <a href="#/studio/novel/${n.id}">${esc(n.title || 'Untitled series')}</a> / <a href="#/studio/novel/${n.id}/bible">Story bible</a> / Style sheet</div>`;
+    app.innerHTML = `<div class="bible">${crumbs}<p class="muted" style="padding:40px 0">Opening the style sheet…</p></div>`;
+    let all;
+    try { all = await bible.load(n.id, true); } catch (err) { app.innerHTML = `<div class="bible">${crumbs}<div class="card"><h2>Style sheet</h2><p>${esc(err.message)}</p></div></div>`; return; }
+    const s = bible.style(all) || bible.blank(n.id, 'style'); let exists = !!bible.style(all);
+    const d = () => s.details;
+    if (!Array.isArray(d().rules)) s.details = { ...d(), rules: [] };
+    if (!Array.isArray(d().spell)) s.details = { ...d(), spell: [] };
+
+    const root = document.createElement('div'); app.replaceChildren(root);
+    const paint = () => {
+      root.innerHTML = `<div class="bible style-page">${crumbs}
+        <header class="bible-head"><div><h1>Style sheet</h1><p class="lead">One page of decisions for the whole series. Private to you. A summary is pinned in the editor’s Bible drawer, and it flags words you’ve said not to use.</p></div><span class="b-state" id="sState" aria-live="polite"></span></header>
+        <form class="card style-card" id="sForm" autocomplete="off">
+          <div class="style-grid">
+            <div class="field"><label for="sPov">Point of view</label><select class="select" id="sPov"><option value="">Not set</option>${POV_OPTIONS.map((o) => `<option ${d().pov === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></div>
+            <div class="field"><label for="sTense">Tense</label><select class="select" id="sTense"><option value="">Not set</option>${TENSE_OPTIONS.map((o) => `<option ${d().tense === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></div>
+            <div class="field"><label for="sTone">Tone in a few words</label><input class="input" id="sTone" maxlength="80" value="${esc(d().tone || '')}" placeholder="Slow dread, quiet, lonely"></div>
+          </div>
+          <div class="field"><label for="sPovNote">Whose eyes, and any exceptions</label><input class="input" id="sPovNote" maxlength="160" value="${esc(d().pov_note || '')}" placeholder="Only the lead. Interludes are the radio logs."></div>
+
+          <section class="style-sec" aria-labelledby="sRulesH"><h2 id="sRulesH">Hard rules</h2><p class="hint">Things you never break, like “the monster is never described directly”.</p>
+            <ol class="style-rules">${d().rules.map((r, i) => `<li><span class="style-n" aria-hidden="true">${i + 1}</span><label class="sr-only" for="sR${i}">Rule ${i + 1}</label><textarea class="textarea" id="sR${i}" data-rule="${i}" rows="1" maxlength="240">${esc(r)}</textarea><button type="button" class="b-link-x" data-unrule="${i}" aria-label="Remove rule ${i + 1}">×</button></li>`).join('') || '<li class="b-link-none">No rules yet.</li>'}</ol>
+            <button type="button" class="btn btn-ghost btn-sm" id="sAddRule" ${d().rules.length >= 30 ? 'disabled' : ''}>+ Add a rule</button></section>
+
+          <section class="style-sec" aria-labelledby="sSpellH"><h2 id="sSpellH">Spelling &amp; capitals</h2><p class="hint">The chapter editor’s Bible drawer warns you when a chapter uses a version from the “Not” column.</p>
+            <div class="style-spell">${d().spell.length ? `<div class="style-spell-h" aria-hidden="true"><span>Write it</span><span>Not <span class="muted">(comma separated)</span></span></div>` : ''}
+              ${d().spell.map((r, i) => `<div class="style-spell-r"><label class="sr-only" for="sW${i}">Correct form ${i + 1}</label><input class="input" id="sW${i}" data-right="${i}" maxlength="60" value="${esc(r.right || '')}" placeholder="Lookout Tower 4"><label class="sr-only" for="sX${i}">Wrong forms ${i + 1}</label><input class="input" id="sX${i}" data-wrong="${i}" maxlength="200" value="${esc((r.wrong || []).join(', '))}" placeholder="Tower Four, lookout tower 4"><button type="button" class="b-link-x" data-unspell="${i}" aria-label="Remove this word">×</button></div>`).join('') || '<p class="b-link-none">No words yet.</p>'}</div>
+            <button type="button" class="btn btn-ghost btn-sm" id="sAddSpell" ${d().spell.length >= 60 ? 'disabled' : ''}>+ Add a word</button></section>
+        </form></div>`;
+    };
+
+    let timer = null; let dirty = false;
+    const read = () => {
+      const f = $('#sForm'); if (!f) return;
+      s.details = {
+        ...d(), pov: $('#sPov').value, tense: $('#sTense').value, tone: $('#sTone').value.trim(), pov_note: $('#sPovNote').value.trim(),
+        rules: $$('[data-rule]', f).map((x) => x.value.trim()),
+        spell: $$('[data-right]', f).map((x) => ({ right: x.value.trim(), wrong: $(`[data-wrong="${x.dataset.right}"]`, f).value.split(',').map((w) => w.trim()).filter(Boolean).slice(0, 12) })),
+      };
+    };
+    const flush = async () => {
+      clearTimeout(timer); if (!dirty) return; dirty = false; const st = $('#sState'); if (st) st.textContent = 'Saving…';
+      const out = { ...s, details: { ...d(), rules: d().rules.filter(Boolean), spell: d().spell.filter((r) => r.right) } };
+      try { await bible.save(out); exists = true; Object.assign(s, { updated_at: out.updated_at }); if (st && !dirty) st.textContent = '✓ Saved'; }
+      catch (err) { dirty = true; if (st) st.textContent = err.message; }
+    };
+    const queue = () => { dirty = true; const st = $('#sState'); if (st) st.textContent = 'Editing…'; clearTimeout(timer); timer = setTimeout(flush, 900); };
+    const restructure = (fn, focusSel) => { read(); fn(); queue(); paint(); if (focusSel) $$(focusSel).pop()?.focus(); };
+    root.addEventListener('input', (ev) => { if (ev.target.closest('#sForm')) { read(); queue(); } });
+    root.addEventListener('change', (ev) => { if (ev.target.closest('#sForm')) { read(); queue(); } });
+    root.addEventListener('click', (ev) => {
+      if (ev.target.closest('#sAddRule')) restructure(() => { s.details.rules = [...d().rules, '']; }, '[data-rule]');
+      else if (ev.target.closest('#sAddSpell')) restructure(() => { s.details.spell = [...d().spell, { right: '', wrong: [] }]; }, '[data-right]');
+      else if (ev.target.closest('[data-unrule]')) { const i = +ev.target.closest('[data-unrule]').dataset.unrule; restructure(() => { s.details.rules = d().rules.filter((_, k) => k !== i); }); }
+      else if (ev.target.closest('[data-unspell]')) { const i = +ev.target.closest('[data-unspell]').dataset.unspell; restructure(() => { s.details.spell = d().spell.filter((_, k) => k !== i); }); }
+    });
+    paint();
+    if (!exists) { const st = $('#sState'); if (st) st.textContent = 'New. Saves as you type.'; }
+    window.onbeforeunload = () => (dirty ? 'Unsaved changes.' : undefined);
+    cleanup = () => { window.onbeforeunload = null; flush(); };
+  });
+
+  /* Bible drawer for the chapter editor: style sheet, spelling slips, and who and what this chapter mentions. */
   function mountBibleDrawer({ n, c, body, titleEl, btn }) {
     const host = document.createElement('aside');
     host.className = 'bible-drawer'; host.id = 'bibleDrawer'; host.setAttribute('aria-label', 'Story bible'); host.hidden = true;
     document.body.appendChild(host);
-    let entries = null; let error = null; let open = false; let q = ''; const expanded = new Set();
+    let all = null; let error = null; let open = false; let q = ''; const expanded = new Set();
     const chapters = () => api.novels.all(n.id).map((x) => (x.id === c.id ? { ...x, title: titleEl.value, content: body.innerHTML } : x));
 
     const item = (e) => {
       const d = e.details || {}; const more = expanded.has(e.id);
       const facts = bible.facts(e);
+      const links = bible.linksOf(e, all);
+      const rows = e.kind === 'character' ? [['Appearance', d.appearance], ['Wants', d.wants], ['Voice', d.voice], ['Knows', d.knows], ['Arc', d.arc]] : e.kind === 'term' ? [['Say it', d.say], ['Meaning', d.facts]] : [['Key facts', d.facts]];
       return `<li class="bd-item ${more ? 'open' : ''}"><button type="button" data-x="${e.id}" aria-expanded="${more}">${bibleAvatar(e, 'sm')}<span class="bd-t"><b>${esc(e.name)}</b><span>${esc(e.role || BIBLE_KIND[e.kind].label)}</span></span></button>
         ${facts && !more ? `<p class="bd-facts">${esc(facts)}</p>` : ''}
-        ${more ? `<dl class="bd-more">${e.kind === 'character' ? [['Appearance', d.appearance], ['Wants', d.wants], ['Voice', d.voice], ['Knows', d.knows]].filter((r) => r[1]).map((r) => `<dt>${r[0]}</dt><dd>${esc(r[1])}</dd>`).join('') : d.facts ? `<dt>Key facts</dt><dd>${esc(d.facts)}</dd>` : ''}${e.notes ? `<dt>Private notes</dt><dd>${esc(e.notes)}</dd>` : ''}${e.aliases?.length ? `<dt>Also called</dt><dd>${esc(e.aliases.join(', '))}</dd>` : ''}</dl><a class="bd-link" href="#/studio/novel/${n.id}/bible?e=${e.id}">Edit entry</a>` : ''}</li>`;
+        ${more ? `<dl class="bd-more">${rows.filter((r) => r[1]).map((r) => `<dt>${r[0]}</dt><dd>${esc(r[1])}</dd>`).join('')}${links.length ? `<dt>Linked</dt><dd>${links.map((x) => `${esc(x.label)} ${esc(x.other.name)}`).join('<br>')}</dd>` : ''}${e.notes ? `<dt>Private notes</dt><dd>${esc(e.notes)}</dd>` : ''}${e.aliases?.length ? `<dt>Also called</dt><dd>${esc(e.aliases.join(', '))}</dd>` : ''}</dl><a class="bd-link" href="#/studio/novel/${n.id}/bible?e=${e.id}">Edit in the bible</a>` : ''}</li>`;
+    };
+    const styleBox = (text) => {
+      const s = bible.style(all); const d = s?.details || {};
+      const slips = s ? bible.spelling(s, text) : [];
+      const head = [d.pov, d.tense, d.tone].filter(Boolean).map(esc).join(' · ');
+      const rules = (d.rules || []).filter(Boolean);
+      return `${slips.length ? `<div class="bd-spell" role="status"><b>Spelling</b><ul>${slips.map((x) => `<li>“${esc(x.wrong)}” ${x.count > 1 ? `×${x.count} ` : ''}→ ${esc(x.right)}</li>`).join('')}</ul></div>` : ''}
+        ${head || rules.length ? `<details class="bd-style"><summary><b>Style</b> <span>${head || `${rules.length} ${pl(rules.length, 'rule')}`}</span></summary>${d.pov_note ? `<p>${esc(d.pov_note)}</p>` : ''}${rules.length ? `<ol>${rules.map((r) => `<li>${esc(r)}</li>`).join('')}</ol>` : ''}<a class="bd-link" href="#/studio/novel/${n.id}/style">Edit the style sheet</a></details>`
+          : `<a class="bd-link bd-style-empty" href="#/studio/novel/${n.id}/style">+ Set up a style sheet</a>`}`;
     };
     function paint() {
-      if (!entries) { host.innerHTML = `<div class="bd-head"><h2>Story bible</h2><button type="button" class="bd-x" data-close aria-label="Close story bible">×</button></div><p class="bd-hint">${error ? esc(error) : 'Loading…'}</p>`; return; }
+      if (!all) { host.innerHTML = `<div class="bd-head"><h2>Story bible</h2><button type="button" class="bd-x" data-close aria-label="Close story bible">×</button></div><p class="bd-hint">${error ? esc(error) : 'Loading…'}</p>`; return; }
+      const entries = bible.list(all);
       const text = plainText(titleEl.value + '\n' + body.innerHTML);
       const inCh = entries.filter((e) => bible.mentioned(e, text));
       const ql = q.trim().toLowerCase();
       const found = ql ? entries.filter((e) => [e.name, ...(e.aliases || [])].join(' ').toLowerCase().includes(ql)) : [];
       const quiet = bible.quiet(entries, chapters());
-      btn.innerHTML = `${ICON_BOOK}Bible${inCh.length ? ` · ${inCh.length}` : ''}`;
+      const slips = bible.style(all) ? bible.spelling(bible.style(all), text).length : 0;
+      btn.innerHTML = `${ICON_BOOK}Bible${inCh.length ? ` · ${inCh.length}` : ''}${slips ? ' <span class="b-dot" aria-label="spelling slips"></span>' : ''}`;
       host.innerHTML = `<div class="bd-head"><h2>In this chapter</h2><button type="button" class="bd-x" data-close aria-label="Close story bible">×</button></div>
+        ${styleBox(text)}
         <p class="bd-hint">Found by name and alias as you type.</p>
         <ul class="bd-list">${inCh.map(item).join('') || `<li class="bd-none">${entries.length ? 'No bible entries mentioned yet.' : 'Your bible is empty.'}</li>`}</ul>
         <label class="sr-only" for="bdSearch">Look up an entry</label><input class="input bd-search" id="bdSearch" type="search" placeholder="Look up anyone or anything" value="${esc(q)}">
         ${ql ? `<ul class="bd-list">${found.map(item).join('') || '<li class="bd-none">No match.</li>'}</ul>` : ''}
-        ${quiet.length ? `<h2 class="bd-sub">Quiet threads</h2><ul class="bd-list">${quiet.map(({ e, last }) => `<li class="bd-quiet"><b>${esc(e.name)}</b><span>Last mentioned in Ch. ${last}</span></li>`).join('')}</ul>` : ''}
+        ${quiet.length ? `<h2 class="bd-sub">Quiet threads</h2><ul class="bd-list">${quiet.map(({ e, last }) => `<li class="bd-quiet"><b>${esc(e.role || e.name)}</b><span>Last mentioned in Ch. ${last}</span></li>`).join('')}</ul>` : ''}
         <div class="bd-actions"><a class="btn btn-ghost btn-sm" href="#/studio/novel/${n.id}/bible?new=character">+ New entry</a><a class="btn btn-ghost btn-sm" href="#/studio/novel/${n.id}/bible">Open full bible</a></div>`;
       if (ql) { const s = $('#bdSearch'); s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
     }
@@ -2156,29 +2516,40 @@
       const x = ev.target.closest('[data-x]'); if (x) { expanded.has(x.dataset.x) ? expanded.delete(x.dataset.x) : expanded.add(x.dataset.x); paint(); }
     });
     host.addEventListener('input', (ev) => { if (ev.target.id === 'bdSearch') { q = ev.target.value; paint(); } });
-    let t = null; const refresh = () => { clearTimeout(t); t = setTimeout(() => { if (entries) paint(); }, 600); };
+    let t = null; const refresh = () => { clearTimeout(t); t = setTimeout(() => { if (all) paint(); }, 600); };
     body.addEventListener('input', refresh); titleEl.addEventListener('input', refresh);
-    bible.load(n.id).then((list) => { entries = list; paint(); }, (err) => { error = err.message; paint(); });
+    bible.load(n.id).then((list) => { all = list; paint(); }, (err) => { error = err.message; paint(); });
     try { if (localStorage.getItem('sfb.bibleDrawer') === '1') setOpen(true); } catch {}
     return () => { clearTimeout(t); host.remove(); document.body.classList.remove('bible-open'); };
   }
 
-  /* Readers' spoiler-safe "Who's who" sheet. */
+  /* Readers' spoiler-safe "Who's who" sheet. Entries, stages and links come pre-filtered from reader_bible(). */
   function openWhosWho({ n, upto, data, mount }) {
     const d = document.createElement('dialog'); d.className = 'whos-sheet'; d.setAttribute('aria-labelledby', 'wwTitle');
-    const groups = [['character', 'People'], ['place', 'Places'], ['other', 'More']].map(([k, label]) => ({ k, label, list: data.entries.filter((e) => (k === 'other' ? !['character', 'place'].includes(e.kind) : e.kind === k)) })).filter((g) => g.list.length);
-    let tab = groups[0]?.k;
+    const entries = data.entries || [];
+    const pubs = api.novels.published(n.id);
+    const pos = (num) => { const i = pubs.findIndex((c) => c.chapter_number === +num); return i >= 0 ? i + 1 : num; };
+    const groupOf = (kind) => (['character', 'place', 'term'].includes(kind) ? kind : 'other');
+    const groups = [['character', 'People'], ['place', 'Places'], ['term', 'Terms'], ['other', 'More']].map(([k, label]) => ({ k, label, list: entries.filter((e) => groupOf(e.kind) === k) })).filter((g) => g.list.length);
+    let tab = groups[0]?.k; let flash = null;
+    const updated = (e) => (e.updated_in === 'end' ? '<span class="ww-upd">After the ending</span>' : e.updated_in ? `<span class="ww-upd">Updated in Ch. ${esc(pos(e.updated_in))}</span>` : '');
     const paint = () => {
       const g = groups.find((x) => x.k === tab);
-      d.innerHTML = `<div class="ww-in"><div class="ww-head"><div><h2 id="wwTitle">Who’s who</h2><p>Only what you’ve read so far. No spoilers.</p></div><span class="ww-upto">Up to Ch. ${upto}</span><button type="button" class="ww-x" data-close aria-label="Close">×</button></div>
+      d.innerHTML = `<div class="ww-in"><div class="ww-head"><div><h2 id="wwTitle">Who’s who</h2><p>${data.ended ? 'You finished the series. Endings unlocked.' : 'Only what you’ve read so far. No spoilers.'}</p></div><span class="ww-upto">Up to Ch. ${upto}</span><button type="button" class="ww-x" data-close aria-label="Close">×</button></div>
         ${groups.length > 1 ? `<div class="ww-tabs" role="group" aria-label="Sections">${groups.map((x) => `<button type="button" data-tab="${x.k}" aria-pressed="${x.k === tab}">${x.label}</button>`).join('')}</div>` : ''}
-        <ul class="ww-list">${g ? g.list.map((e) => `<li>${bibleAvatar(e)}<div><b>${esc(e.name)}</b>${e.role ? `<span class="ww-role">${esc(e.role)}</span>` : ''}${e.summary ? `<p>${esc(e.summary)}</p>` : ''}</div></li>`).join('') : '<li class="ww-none">Nothing here yet.</li>'}
+        <ul class="ww-list">${g ? g.list.map((e) => `<li id="ww-${esc(e.id)}" class="${flash === e.id ? 'flash' : ''}">${bibleAvatar(e)}<div><b>${esc(e.name)}</b>${e.say ? ` <span class="ww-say">say “${esc(e.say)}”</span>` : ''}${e.role ? `<span class="ww-role">${esc(e.role)}</span>` : ''}${e.summary ? `<p>${esc(e.summary)}</p>` : ''}${updated(e)}
+            ${(e.links || []).length ? `<div class="ww-links"><span>Linked</span>${e.links.map((l) => `<button type="button" class="ww-link" data-go="${esc(l.id)}">${bibleAvatar(l, 'xs')}${esc(l.label)} · ${esc(l.name)}</button>`).join('')}</div>` : ''}</div></li>`).join('') : '<li class="ww-none">Nothing here yet.</li>'}
           ${data.locked ? `<li class="ww-locked"><span class="b-av" aria-hidden="true">?</span><div><b>${data.locked} more ${data.locked === 1 ? 'entry' : 'entries'}</b><p>Keep reading to unlock.</p></div></li>` : ''}</ul>
         <p class="ww-fine">Written by ${esc(api.users.byId(n.author_id)?.name || 'the author')}.</p></div>`;
     };
     d.addEventListener('click', (ev) => {
       if (ev.target === d || ev.target.closest('[data-close]')) { d.close(); return; }
-      const b = ev.target.closest('[data-tab]'); if (b) { tab = b.dataset.tab; paint(); }
+      const b = ev.target.closest('[data-tab]'); if (b) { tab = b.dataset.tab; flash = null; paint(); return; }
+      const go = ev.target.closest('[data-go]'); if (go) {
+        const t = entries.find((e) => e.id === go.dataset.go); if (!t) return;
+        tab = groupOf(t.kind); flash = t.id; paint();
+        const li = d.querySelector(`#ww-${CSS.escape(t.id)}`); li?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
     });
     d.addEventListener('close', () => d.remove());
     paint(); (mount || document.body).appendChild(d); d.showModal();
