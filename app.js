@@ -141,6 +141,8 @@
     features.sql = !upcoming.error && reviews !== null;
     features.mod = features.sql && mod.data === true;
     features.chRatings = features.sql && chRatings !== null; // needs supabase-chapter-ratings.sql
+    // Chapter recaps, the "In this chapter" strip and "About this story" need story-bible-v3.sql (adds chapters.recap and novels.about).
+    features.v3 = chapters.length ? 'recap' in chapters[0] : novels.length ? 'about' in novels[0] : false;
     const reading_progress = {}, reading_log = {}, reading_pct = {};
     progress.forEach((p) => {
       (reading_progress[p.user_id] ||= {})[p.novel_id] = p.chapter_id;
@@ -241,6 +243,7 @@
         const c = api.chapters.byId(id); const p = { ...patch, updated_at: now() };
         if (p.content !== undefined) p.content = sanitize(p.content);
         if (p.author_note !== undefined) p.author_note = String(p.author_note).slice(0, 1000);
+        if (p.recap !== undefined) p.recap = String(p.recap).slice(0, 400);
         await must(sb.from('chapters').update(p).eq('id', id)); Object.assign(c, p);
         const n = api.novels.byId(c.novel_id); n.updated_at = now(); sb.from('novels').update({ updated_at: n.updated_at }).eq('id', n.id).then(noop, noop);
         return c;
@@ -917,6 +920,7 @@
             <div class="series-cta">
               ${chs.length ? `<a class="btn btn-primary btn-lg" href="#/novel/${esc(n.slug)}/ch/${started ? resumeIdx + 1 : 1}">${!started ? 'Read first chapter' : caughtUp ? `Reread · Ch. ${resumeIdx + 1}` : `Continue · Ch. ${resumeIdx + 1}`}</a>` : '<span></span>'}
               <button class="btn btn-ghost btn-lg sub-btn" id="subBtn" aria-pressed="${following}">${followLabel(following)}</button>
+              ${features.v3 && n.status === 'completed' && chs.length ? `<a class="btn btn-ghost btn-lg" href="#/novel/${esc(n.slug)}/about">About this story</a>` : ''}
               <button class="btn btn-ghost btn-lg fav-btn" id="favBtn" aria-pressed="${faved}">${faved ? '★ Favorited' : '☆ Favorite'}</button>
               ${canGift ? `<button class="btn btn-ghost btn-lg gift-btn" id="giftBtn">${ICON_GIFT}Gift series</button>` : ''}
             </div>
@@ -1066,12 +1070,21 @@
     };
     const seriesPick = () => starPick('series', me ? api.reviews.mine(me.id, n.id)?.rating ?? null : null, `Rate ${n.title} from 0 to 5 stars`);
 
+    /** "Previously": the last chapter's recap, collapsed if the reader finished that chapter in the last day. */
+    const previously = (idx) => {
+      const prev = chs[idx - 1]; if (!features.v3 || !prev || !prev.recap) return '';
+      const log = me ? db.reading_log[me.id] : null;
+      const fresh = log && log.novel_id === n.id && log.chapter_id === prev.id && now() - log.at < DAY;
+      return `<details class="ep-prev" ${fresh ? '' : 'open'}><summary><b>Previously</b><span>Ch. ${idx} recap</span></summary><p>${esc(prev.recap)}</p></details>`;
+    };
     const chapterBlock = (idx) => {
       const c = chs[idx]; const words = wordCount(c.content);
       return `<article class="ep" id="ch-${idx + 1}" data-idx="${idx}">
         <header class="ep-head"><div class="k">Chapter ${idx + 1} of ${chs.length}</div><h1>${esc(c.title)}</h1><div class="d">${esc(fmtDate(c.published_at))} · ${readMin(words)} min read · ${compact(c.views)} ${pl(c.views, 'view')}</div></header>
+        ${previously(idx)}
         <div class="ep-body">${sanitize(c.content)}</div>
         ${c.author_note ? `<aside class="note"><span class="avatar" aria-hidden="true">${esc(initials(a.name))}</span><div><div class="nh">Author's note</div><div class="nn">${nm(a)}</div><div class="nb">${esc(c.author_note)}</div></div></aside>` : ''}
+        ${features.v3 ? `<section class="ep-cast" id="cast-${c.id}" aria-labelledby="castH-${c.id}" hidden></section>` : ''}
         <div class="ep-actions">
           <button class="like" data-like="${c.id}" aria-pressed="${me ? api.likes.has(me.id, c.id) : false}">♥ <span>${compact(c.likes)}</span></button>
           <button class="subq" data-sub aria-pressed="${following()}">${followLabel(following())}</button>
@@ -1084,7 +1097,7 @@
           ? `<div class="gift-band mine"><span class="gb-art">${giftSvg('candle', 40)}</span><div class="gb-t"><b>Gifts on this chapter</b><span data-gift-count="${c.id}">${giftCountText(c.gift_count, 'No gifts yet')}</span></div></div>`
           : `<div class="gift-band"><span class="gb-art">${giftSvg('candle', 40)}</span><div class="gb-t"><b>Enjoyed this chapter?</b><span>Send ${esc(a.name)} a gift. <span class="gb-count" data-gift-count="${c.id}">${c.gift_count ? giftCountText(c.gift_count) + ' so far.' : ''}</span></span></div><button type="button" class="gb-btn" data-gift="${c.id}">${ICON_GIFT}Send a gift</button></div>`}
         <section class="ep-comments" id="cmts-${c.id}"></section>
-        ${idx + 1 < chs.length ? `<div class="ep-next" data-sentinel="${idx + 1}"></div>` : `<div class="ep-end"><b>You are caught up</b>${upcoming && upcoming.at > now() ? `The next chapter arrives ${esc(fmtWhen(upcoming.at))} (${esc(fmtIn(upcoming.at))}).` : n.status === 'completed' ? 'This series is complete.' : n.update_day !== null ? `New chapters arrive on ${DAYS_LONG[n.update_day]}s.` : 'More is on the way.'}${features.sql && !mine ? `<div class="ep-series-rate"><span>How’s the series so far?</span>${seriesPick()}<a class="ep-review" href="#/novel/${esc(n.slug)}?go=reviews">${api.reviews.mine(me?.id, n.id)?.body ? 'Edit your review' : 'Write a review'}</a></div>` : ''}<br><button class="btn btn-sm" data-sub data-long aria-pressed="${following()}" style="margin-top:12px">${followLabel(following(), true)}</button></div>`}
+        ${idx + 1 < chs.length ? `<div class="ep-next" data-sentinel="${idx + 1}"></div>` : `${n.status === 'completed' && features.v3 && !(upcoming && upcoming.at > now()) ? `<section class="ep-fin" aria-label="The end"><div class="k">The end</div><h2>You finished ${esc(n.title)}</h2><p>Endings are unlocked now. See where everyone ended up, and read what ${esc(a.name)} has to say.</p><a class="btn btn-primary" href="#/novel/${esc(n.slug)}/about">About this story</a></section>` : ''}<div class="ep-end"><b>You are caught up</b>${upcoming && upcoming.at > now() ? `The next chapter arrives ${esc(fmtWhen(upcoming.at))} (${esc(fmtIn(upcoming.at))}).` : n.status === 'completed' ? 'This series is complete.' : n.update_day !== null ? `New chapters arrive on ${DAYS_LONG[n.update_day]}s.` : 'More is on the way.'}${features.sql && !mine ? `<div class="ep-series-rate"><span>How’s the series so far?</span>${seriesPick()}<a class="ep-review" href="#/novel/${esc(n.slug)}?go=reviews">${api.reviews.mine(me?.id, n.id)?.body ? 'Edit your review' : 'Write a review'}</a></div>` : ''}<br><button class="btn btn-sm" data-sub data-long aria-pressed="${following()}" style="margin-top:12px">${followLabel(following(), true)}</button></div>`}
       </article>`;
     };
 
@@ -1099,11 +1112,39 @@
       host.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => { if (!(await askConfirm('This comment will be deleted for everyone.', { title: 'Delete comment?', ok: 'Delete', danger: true }))) return; await api.comments.remove(b.dataset.del); renderComments(c); }));
     }
 
+    /* "In this chapter": visible bible entries this chapter mentions, as of this chapter (from chapter_cast()). */
+    async function renderCast(c, idx) {
+      const host = $(`#cast-${c.id}`); if (!host) return;
+      const { data, error } = await sb.rpc('chapter_cast', { p_novel: n.id, p_chapter: c.id });
+      const list = (!error && data?.entries) || []; if (!list.length) return;
+      let sel = null;
+      const card = (e) => `<div class="ec-card">${bibleAvatar(e, 'lg')}<div><b>${esc(e.name)}</b>${e.say ? ` <span class="ww-say">say “${esc(e.say)}”</span>` : ''}${e.role ? `<span class="ww-role">${esc(e.role)}</span>` : ''}${e.summary ? `<p>${esc(e.summary)}</p>` : ''}
+          ${(e.links || []).length ? `<div class="ww-links"><span>Linked</span>${e.links.map((l) => `<button type="button" class="ww-link" data-cast-go="${esc(l.id)}">${bibleAvatar(l, 'xs')}${esc(l.label)} · ${esc(l.name)}</button>`).join('')}</div>` : ''}</div></div>`;
+      const paint = () => {
+        const e = list.find((x) => x.id === sel);
+        host.innerHTML = `<div class="ec-head"><h2 id="castH-${c.id}">In this chapter</h2><button type="button" class="ec-all" data-cast-all>Full Who’s who</button></div>
+          <ul class="ec-row">${list.map((x) => `<li><button type="button" data-cast-pick="${esc(x.id)}" aria-pressed="${x.id === sel}">${bibleAvatar(x, 'lg')}<span>${esc(x.name)}</span></button></li>`).join('')}</ul>
+          ${e ? card(e) : '<p class="ec-hint">Tap a name for a spoiler-free reminder.</p>'}`;
+      };
+      host.addEventListener('click', async (ev) => {
+        const b = ev.target.closest('[data-cast-pick]'); if (b) { sel = sel === b.dataset.castPick ? null : b.dataset.castPick; paint(); return; }
+        const g = ev.target.closest('[data-cast-go]'); if (g) { if (list.some((x) => x.id === g.dataset.castGo)) { sel = g.dataset.castGo; paint(); } else openGuide(idx + 1); return; }
+        if (ev.target.closest('[data-cast-all]')) openGuide(idx + 1);
+      });
+      paint(); host.hidden = false;
+    }
+    async function openGuide(upto) {
+      const data = await bible.forReader(n.id, upto);
+      if (!data) { toast('Couldn’t load the guide. Try again in a moment.'); return; }
+      openWhosWho({ n, upto, data, mount: reader });
+    }
+
     function appendChapter(idx) {
       if (loaded.has(idx) || !chs[idx]) return;
       loaded.add(idx);
       canvas.insertAdjacentHTML('beforeend', chapterBlock(idx));
       renderComments(chs[idx]);
+      renderCast(chs[idx], idx);
       const sentinel = canvas.querySelector(`[data-sentinel="${idx + 1}"]`); if (sentinel) io.observe(sentinel);
       headIO.observe($(`#ch-${idx + 1}`));
     }
@@ -1168,12 +1209,7 @@
     // Who's who: only shows up if the writer has made bible entries visible to readers.
     const whoBtn = $('#rdWhoBtn');
     bible.forReader(n.id, chs.length).then((all) => { if (all && (all.entries.length || all.locked)) whoBtn.hidden = false; });
-    whoBtn.addEventListener('click', async () => {
-      const upto = current + 1;
-      const data = await bible.forReader(n.id, upto);
-      if (!data) { toast('Couldn’t load the guide. Try again in a moment.'); return; }
-      openWhosWho({ n, upto, data, mount: reader });
-    });
+    whoBtn.addEventListener('click', () => openGuide(current + 1));
 
     // Hide chrome on scroll down, reveal on scroll up; progress bar.
     let lastY = window.scrollY;
@@ -1505,6 +1541,12 @@
         ${features.sql ? `<div class="card plan-card"><div class="row between" style="margin-bottom:6px"><h2 style="margin:0">Release plan</h2>${drafts.length ? `<button class="btn btn-sm" id="planBtn">Schedule drafts</button>` : ''}</div>
           ${queued.length ? `<ol class="plan-list">${queued.map((c) => `<li><span class="pl-when">${esc(fmtWhen(c.scheduled_at))}</span><a href="#/studio/novel/${n.id}/ch/${c.id}">${esc(c.title || 'Untitled chapter')}</a><span class="muted small">${esc(fmtIn(c.scheduled_at))}</span></li>`).join('')}</ol><p class="hint">Scheduled chapters keep saving as you edit, right up until they go live. Followers are notified at release.</p>`
             : `<p class="muted small" style="margin:0">Nothing scheduled. ${drafts.length ? 'Use <b>Schedule drafts</b> to queue your drafts on a regular rhythm, or schedule one at a time below.' : 'Write a draft, then schedule it to go live on your release day.'}</p>`}</div>` : ''}
+        ${features.v3 ? `<div class="card about-card"><h2>About this story</h2><p class="small muted">A page for readers who finish, once the series is marked complete${n.status === 'completed' ? `. <a href="#/novel/${esc(n.slug)}/about">View it</a>` : ''}. Answers and endings come from your Story bible.</p>
+          <div class="field"><label for="abAfter">Afterword</label><textarea class="textarea" id="abAfter" rows="5" maxlength="6000" placeholder="Why you wrote it, what changed, what’s next. Spoilers are fine here.">${esc(n.about?.afterword || '')}</textarea></div>
+          <label class="b-check"><input type="checkbox" id="abThreads" ${n.about?.show_threads !== false ? 'checked' : ''}> Show “Questions answered” from my resolved threads</label>
+          <label class="b-check"><input type="checkbox" id="abCast" ${n.about?.show_cast !== false ? 'checked' : ''}> Show the cast with “Where they ended up”</label>
+          <label class="b-check"><input type="checkbox" id="abTimeline" ${n.about?.show_timeline ? 'checked' : ''}> Show the timeline in story order</label>
+          <div class="row" style="margin-top:10px"><button type="button" class="btn btn-sm" id="abSave">Save</button></div></div>` : ''}
         <a class="card bible-card" href="#/studio/novel/${n.id}/bible"><span class="bible-card-ico">${ICON_BOOK}</span><span><b>Story bible</b><span>Characters, places, rules and open threads. Private to you.</span></span><span class="bible-card-go" aria-hidden="true">›</span></a>
         <div class="card"><div class="row between" style="margin-bottom:8px"><h2 style="margin:0">Chapters</h2><button class="btn btn-sm" id="newCh">New chapter</button></div>
           <ol class="ep-rows">${chs.map(chRow).join('') || '<li style="display:block"><div class="empty"><h3>No chapters yet</h3><p>Add the first one and start writing.</p></div></li>'}</ol></div>
@@ -1556,6 +1598,11 @@
 
     $('#pubNovel')?.addEventListener('click', async () => { await api.novels.setStatus(n.id, 'ongoing'); toast('Series published', { href: `#/novel/${n.slug}`, label: 'View' }); render(); });
     $('#offline')?.addEventListener('click', async () => { if (!(await askConfirm(`Readers will not see it. Nothing is deleted.${queued.length ? ' Scheduled chapters will still go live at their time, which puts the series back online. Unschedule them first if you want it to stay offline.' : ''}`, { title: 'Take the series offline?', ok: 'Take offline' }))) return; await api.novels.setStatus(n.id, 'draft'); toast('Series is offline'); render(); });
+    $('#abSave')?.addEventListener('click', async (ev) => {
+      const about = { ...(n.about || {}), afterword: $('#abAfter').value.trim().slice(0, 6000), show_threads: $('#abThreads').checked, show_cast: $('#abCast').checked, show_timeline: $('#abTimeline').checked };
+      ev.target.disabled = true;
+      try { await api.novels.update(n.id, { about }); toast('About page saved'); } catch (err) { toast(err.message); } finally { ev.target.disabled = false; }
+    });
     $('#delNovel').addEventListener('click', async () => { if (!(await askConfirm(`“${n.title || 'Untitled series'}” and all its chapters, comments and followers will be deleted. This cannot be undone.`, { title: 'Delete this series?', ok: 'Delete series', danger: true }))) return; const old = n.cover_image; await api.novels.remove(n.id); api.covers.remove(old); toast('Series deleted'); go('/studio'); });
     $('#newCh').addEventListener('click', async () => { const c = await api.chapters.create(n.id); go(`/studio/novel/${n.id}/ch/${c.id}`); });
     $('#planBtn')?.addEventListener('click', async () => { if (await openPlanDialog(n)) render(); });
@@ -2206,7 +2253,10 @@
               + area('bFacts', 'Full meaning and how it’s used', d.facts, 'Who says it, when, and what it really means', 4)
             : area('bFacts', 'Key facts', d.facts, 'The details you must keep consistent', 4)}
         ${e.kind === 'thread' ? `<div class="row" style="gap:14px;align-items:end"><label class="b-check" style="flex:1"><input type="checkbox" id="bResolved" ${bible.isResolved(e) ? 'checked' : ''}> Resolved in the story</label>
-            <div class="field" style="flex:1" ${bible.isResolved(e) ? '' : 'hidden'} id="bResWrap"><label for="bResIn">Paid off in</label><select class="select" id="bResIn">${chOptions(chapters, d.resolved_in, 'Not sure')}</select></div></div>` : ''}
+            <div class="field" style="flex:1" ${bible.isResolved(e) ? '' : 'hidden'} id="bResWrap"><label for="bResIn">Paid off in</label><select class="select" id="bResIn">${chOptions(chapters, d.resolved_in, 'Not sure')}</select></div></div>
+            <fieldset class="b-reader"><legend>“About this story” page</legend>
+              <div class="field"><label for="bAbout">After the series ends</label><select class="select" id="bAbout"><option value="auto" ${!d.about || d.about === 'auto' ? 'selected' : ''}>Show under “Questions answered” once resolved</option><option value="open" ${d.about === 'open' ? 'selected' : ''}>Show as “left open, on purpose”</option><option value="hide" ${d.about === 'hide' ? 'selected' : ''}>Don’t show</option></select></div>
+              <div class="field"><label for="bAnswer">The answer, in a line <span class="muted">(optional)</span></label><textarea class="textarea" id="bAnswer" rows="2" maxlength="300" placeholder="Only readers who finished see this.">${esc(d.answer || '')}</textarea></div></fieldset>` : ''}
         <div class="row" style="gap:14px;align-items:start">
           <div class="field" style="flex:1"><label for="bFirst">${firstLabel}</label><select class="select" id="bFirst">${chOptions(chapters, e.first_chapter, 'Not yet')}</select></div>
           <div class="field" style="flex:1"><span class="lbl">Colour</span><div class="b-swatches" id="bColors">${BIBLE_COLORS.map((c) => `<button type="button" data-c="${c}" style="background:${c}" aria-label="Colour ${c}" aria-pressed="${e.color === c}"></button>`).join('')}</div></div>
@@ -2246,7 +2296,9 @@
             </ol>
             <button type="button" class="btn btn-ghost btn-sm" id="bAddStage" data-noread>+ Add a stage</button>
             <span class="hint">Your private notes are never shown.</span>
-          </div></fieldset>
+          </div>
+          ${features.v3 && e.kind === 'timeline' ? `<label class="b-check"><input type="checkbox" id="bAboutHide" ${d.about_hide ? 'checked' : ''}> Leave out of the timeline on the “About this story” page</label>` : ''}
+          ${features.v3 && !['thread', 'timeline'].includes(e.kind) ? `<label class="b-check" id="bAboutRevWrap" ${e.reader_visible ? 'hidden' : ''}><input type="checkbox" id="bAboutRev" ${d.about_reveal ? 'checked' : ''}> Reveal on the “About this story” page after the series ends</label>` : ''}</fieldset>
         <div class="row between"><button type="button" class="btn btn-ghost btn-sm" id="bDel">Delete</button><button type="button" class="btn btn-sm" id="bDone">Done</button></div>
       </form>`;
 
@@ -2261,7 +2313,9 @@
           : e.kind === 'term'
             ? { facts: $('#bFacts').value.trim(), source: $('#bSource').value, say: $('#bSay').value.trim() }
             : { facts: $('#bFacts').value.trim() };
-        if (e.kind === 'thread') { own.resolved = $('#bResolved').checked; own.resolved_in = own.resolved && $('#bResIn').value ? +$('#bResIn').value : null; }
+        if (e.kind === 'thread') { own.resolved = $('#bResolved').checked; own.resolved_in = own.resolved && $('#bResIn').value ? +$('#bResIn').value : null; own.about = $('#bAbout').value; own.answer = $('#bAnswer').value.trim(); }
+        if ($('#bAboutRev')) own.about_reveal = $('#bAboutRev').checked;
+        if ($('#bAboutHide')) own.about_hide = $('#bAboutHide').checked;
         const extra = $$('[data-stage]', f).map((li) => { const i = li.dataset.stage; const v = $(`#bStF${i}`).value; const text = $(`#bStT${i}`).value.trim(); return v === 'end' ? { end: true, text } : { from: +v || e.visible_from || 1, text }; });
         e.details = { ...keep, ...own, stages: extra };
         e.first_chapter = $('#bFirst').value ? +$('#bFirst').value : null;
@@ -2277,7 +2331,7 @@
       const commit = async () => { queueSave(e); await flush(); paintList(); paintNav(); paintEdit(); };
       f.addEventListener('input', changed); f.addEventListener('change', changed);
       $('#bFrom').addEventListener('change', () => { f.dataset.fromTouched = '1'; });
-      $('#bVis').addEventListener('change', () => { $('#bVisFields').hidden = !$('#bVis').checked; });
+      $('#bVis').addEventListener('change', () => { $('#bVisFields').hidden = !$('#bVis').checked; const w = $('#bAboutRevWrap'); if (w) w.hidden = $('#bVis').checked; });
       if (e.kind === 'thread') $('#bResolved').addEventListener('change', () => { $('#bResWrap').hidden = !$('#bResolved').checked; });
       $('#bColors').addEventListener('click', (ev) => { const b = ev.target.closest('[data-c]'); if (!b) return; e.color = b.dataset.c; $$('button', $('#bColors')).forEach((x) => x.setAttribute('aria-pressed', x === b)); changed(); });
 
@@ -2555,6 +2609,62 @@
     paint(); (mount || document.body).appendChild(d); d.showModal();
   }
 
+  /* "About this story": for readers who finished a completed series (data from about_story()). */
+  route('/novel/:slug/about', async ({ app, params }) => {
+    const n = api.novels.bySlug(params.slug);
+    if (!n || (!api.novels.isPublic(n) && auth.current()?.id !== n.author_id)) return notFound(app, 'That series isn’t available.');
+    const a = api.users.byId(n.author_id); const me = auth.current(); const mine = me?.id === n.author_id;
+    const chs = api.novels.published(n.id);
+    setTitle(`About this story · ${n.title}`);
+    const crumbs = `<div class="crumbs"><a href="#/novel/${esc(n.slug)}">${esc(n.title)}</a> / About this story</div>`;
+    if (!features.v3) return notFound(app, 'This page isn’t set up yet.');
+    if (n.status !== 'completed' && !mine) { app.innerHTML = `<div class="page about-page">${crumbs}<h1>About this story</h1><p class="muted">This page opens when ${esc(n.title)} is complete.</p></div>`; return; }
+    app.innerHTML = `<div class="page about-page">${crumbs}<p class="muted" style="padding:40px 0">Opening…</p></div>`;
+    const { data, error } = await sb.rpc('about_story', { p_novel: n.id });
+    if (error || !data) { app.innerHTML = `<div class="page about-page">${crumbs}<h1>About this story</h1><p class="muted">${error ? 'Couldn’t load this page. Try again in a moment.' : 'This page opens when the series is complete.'}</p></div>`; return; }
+    const pos = (num) => { const i = chs.findIndex((c) => c.chapter_number === +num); return i >= 0 ? i + 1 : num; };
+    const lastId = chs[chs.length - 1]?.id;
+    const finished = mine || (me && db.reading_progress[me.id]?.[n.id] === lastId);
+    const cast = data.cast || []; const threads = data.threads || []; const tl = data.timeline || [];
+    const groupOf = (kind) => (['character', 'place', 'term'].includes(kind) ? kind : 'other');
+    const groups = [['character', 'People'], ['place', 'Places'], ['term', 'Terms'], ['other', 'More']].map(([k, label]) => ({ k, label, list: cast.filter((e) => groupOf(e.kind) === k) })).filter((g) => g.list.length);
+    let tab = groups[0]?.k; let reveal = finished;
+    const after = String(n.about?.afterword || '').trim();
+    const paras = (t) => t.split(/\n\s*\n/).map((p) => `<p>${esc(p).replace(/\n/g, '<br>')}</p>`).join('');
+    const stageLabel = (s) => (s.end ? 'End' : `Ch. ${pos(s.from)}`);
+    const castCard = (e) => `<li class="ab-card ${e.revealed ? 'is-revealed' : ''}" id="ab-${esc(e.id)}">${bibleAvatar(e, 'lg')}<div><b>${esc(e.name)}</b>${e.say ? ` <span class="ww-say">say “${esc(e.say)}”</span>` : ''}${e.role ? `<span class="ww-role">${esc(e.role)}</span>` : ''}
+        ${e.revealed ? '<span class="ab-rev">Revealed after the ending</span>' : ''}${e.summary ? `<p>${esc(e.summary)}</p>` : ''}
+        ${(e.stages || []).length > 1 ? `<details class="ab-stages"><summary>How they changed · ${e.stages.length} stages</summary><ol>${e.stages.map((s) => `<li><b>${stageLabel(s)}</b> ${esc(s.text)}</li>`).join('')}</ol></details>` : ''}
+        ${(e.links || []).length ? `<div class="ww-links"><span>Linked</span>${e.links.map((l) => `<button type="button" class="ww-link" data-go="${esc(l.id)}">${bibleAvatar(l, 'xs')}${esc(l.label)} · ${esc(l.name)}</button>`).join('')}</div>` : ''}</div></li>`;
+    const paint = () => {
+      const g = groups.find((x) => x.k === tab);
+      app.innerHTML = `<div class="page about-page">${crumbs}
+        <header class="ab-head">${thumb(n, { badge: false })}<div><div class="chip-set">${n.genres.slice(0, 2).map((x) => `<span class="chip">${esc(x)}</span>`).join('')}<span class="chip ab-done">Complete · ${plural(chs.length, 'chapter')}</span></div>
+          <h1>About this story</h1><p class="by">by <a href="#/u/${esc(a?.username || '')}">${nm(a)}</a> · For readers who reached the end. Full of spoilers.</p></div></header>
+        ${!reveal ? `<div class="ab-gate" role="note"><b>Spoilers ahead.</b> This page talks about the ending of ${esc(n.title)}. <div class="row" style="margin-top:12px"><button type="button" class="btn btn-sm" id="abShow">Show it anyway</button><a class="btn btn-ghost btn-sm" href="#/novel/${esc(n.slug)}">Back to the series</a></div></div>` : `
+        <div class="ab-cols">
+          <div class="ab-main">
+            ${after ? `<article aria-labelledby="abAw"><h2 id="abAw">Afterword</h2><div class="ab-after">${paras(after)}</div></article>` : mine ? '<p class="muted small">No afterword yet. Add one in Studio, under “About this story”.</p>' : ''}
+            ${threads.length ? `<section aria-labelledby="abQa"><h2 id="abQa">Questions answered</h2><p class="ab-sub">The mysteries the story set up, and where each one paid off.</p>
+              <ol class="ab-qa">${threads.map((t) => `<li class="${t.left_open ? 'is-open' : ''}"><div class="ab-qa-top"><b>${esc(t.question)}</b><span>${t.left_open ? 'Left open, on purpose' : t.resolved_in ? `Answered in Ch. ${esc(pos(t.resolved_in))}` : 'Answered'}</span></div>${t.answer ? `<p>${esc(t.answer)}</p>` : ''}${t.planted ? `<div class="ab-qa-meta">Set up in Ch. ${esc(pos(t.planted))}</div>` : ''}</li>`).join('')}</ol></section>` : ''}
+            ${tl.length ? `<section aria-labelledby="abTl"><h2 id="abTl">Timeline</h2><p class="ab-sub">What really happened, in order.</p><ol class="ab-tl">${tl.map((t) => `<li><span class="ab-tl-when">${esc(t.when || '')}</span><b>${esc(t.name)}</b>${t.told_in ? `<span class="ab-qa-meta">Told in Ch. ${esc(pos(t.told_in))}</span>` : ''}</li>`).join('')}</ol></section>` : ''}
+          </div>
+          ${groups.length ? `<aside class="ab-side" aria-labelledby="abCast"><div class="ab-side-h"><h2 id="abCast">Where they ended up</h2><span class="muted small">Full cast, unlocked</span></div>
+            ${groups.length > 1 ? `<div class="ww-tabs" role="group" aria-label="Sections">${groups.map((x) => `<button type="button" data-tab="${x.k}" aria-pressed="${x.k === tab}">${x.label} ${x.list.length}</button>`).join('')}</div>` : ''}
+            <ul class="ab-cast">${g ? g.list.map(castCard).join('') : ''}</ul></aside>` : ''}
+        </div>`}
+        <div class="ab-foot"><a class="btn btn-ghost" href="#/novel/${esc(n.slug)}">Back to ${esc(n.title)}</a>${features.sql && !mine ? `<a class="btn btn-ghost" href="#/novel/${esc(n.slug)}?go=reviews">Leave a review</a>` : ''}</div></div>`;
+    };
+    const onClick = (ev) => {
+      if (ev.target.closest('#abShow')) { reveal = true; paint(); return; }
+      const b = ev.target.closest('[data-tab]'); if (b && ev.target.closest('.about-page')) { tab = b.dataset.tab; paint(); return; }
+      const go = ev.target.closest('.about-page [data-go]'); if (go) { const t = cast.find((x) => x.id === go.dataset.go); if (!t) return; tab = groupOf(t.kind); paint(); const li = document.getElementById('ab-' + t.id); li?.classList.add('flash'); li?.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+    };
+    app.addEventListener('click', onClick);
+    cleanup = () => app.removeEventListener('click', onClick);
+    paint();
+  });
+
   /* Chapter editor autosave.
      Every keystroke is backed up in this browser right away (survives a closed tab, a crash, or no internet).
      Drafts also save to the server a moment after you stop typing, plus every 30 seconds while you keep going.
@@ -2585,12 +2695,14 @@
         <span class="words" id="words"></span></div>
       <div class="ed-body" id="body" contenteditable="true" data-placeholder="Begin the chapter…" spellcheck="true">${sanitize(c.content)}</div>
       <div class="ed-note"><div class="card"><h2>Author's note <span class="muted" style="font-weight:400;font-size:var(--t-xs)">optional</span></h2><p>Shown to readers at the end of this chapter, after the text. Thank people, tease what is next, or explain a delay.</p>
-        <textarea class="textarea" id="note" maxlength="1000" placeholder="Thanks for reading. Next chapter lands Thursday.">${esc(c.author_note)}</textarea><div class="count" id="noteCount"></div></div></div></div>`;
+        <textarea class="textarea" id="note" maxlength="1000" placeholder="Thanks for reading. Next chapter lands Thursday.">${esc(c.author_note)}</textarea><div class="count" id="noteCount"></div></div>
+        ${features.v3 ? `<div class="card"><h2>Chapter recap <span class="muted" style="font-weight:400;font-size:var(--t-xs)">optional</span></h2><p>2–3 sentences. Shown as “Previously” at the top of the next chapter, for readers coming back after a break. Say what happened, and spoil nothing that comes later.</p>
+        <textarea class="textarea" id="recap" maxlength="400" rows="3" placeholder="Dana stopped answering the radio. Cole stayed in the tower all night.">${esc(c.recap || '')}</textarea><div class="count" id="recapCount"></div></div>` : ''}</div></div>`;
 
-    const body = $('#body'), title = $('#title'), note = $('#note'), state = $('#state');
-    const words = () => { $('#words').textContent = `${wordCount(body.innerHTML).toLocaleString()} words · ${readMin(wordCount(body.innerHTML))} min`; $('#noteCount').textContent = `${note.value.length} / 1000`; };
-    const snapshot = () => ({ title: title.value.trim(), content: body.innerHTML, author_note: note.value.trim() });
-    const same = (x) => x && x.title === (c.title || '') && x.content === (c.content || '') && x.author_note === (c.author_note || '');
+    const body = $('#body'), title = $('#title'), note = $('#note'), recap = $('#recap'), state = $('#state');
+    const words = () => { $('#words').textContent = `${wordCount(body.innerHTML).toLocaleString()} words · ${readMin(wordCount(body.innerHTML))} min`; $('#noteCount').textContent = `${note.value.length} / 1000`; if (recap) $('#recapCount').textContent = `${recap.value.length} / 400`; };
+    const snapshot = () => ({ title: title.value.trim(), content: body.innerHTML, author_note: note.value.trim(), ...(recap ? { recap: recap.value.trim() } : {}) });
+    const same = (x) => x && x.title === (c.title || '') && x.content === (c.content || '') && x.author_note === (c.author_note || '') && (!recap || (x.recap ?? '') === (c.recap || ''));
     words();
 
     // Status pill: Saving… / Saved 2 min ago / Saved on this device / Offline
@@ -2635,11 +2747,11 @@
     const backup = draftBackup.get(c.id);
     if (backup && !same(backup) && backup.at > (c.updated_at || 0) - 1000) {
       $('#restoreBar').innerHTML = `<div class="restore-bar" role="status"><span><b>Unsaved changes found</b> from ${esc(timeAgo(backup.at))}. Want them back?</span><button class="btn btn-primary btn-sm" id="rsYes">Restore</button><button class="btn btn-ghost btn-sm" id="rsNo">Discard</button></div>`;
-      $('#rsYes').addEventListener('click', () => { title.value = backup.title || ''; body.innerHTML = sanitize(backup.content || ''); note.value = backup.author_note || ''; $('#restoreBar').innerHTML = ''; words(); markDirty(); toast('Changes restored'); });
+      $('#rsYes').addEventListener('click', () => { title.value = backup.title || ''; body.innerHTML = sanitize(backup.content || ''); note.value = backup.author_note || ''; if (recap) recap.value = backup.recap || ''; $('#restoreBar').innerHTML = ''; words(); markDirty(); toast('Changes restored'); });
       $('#rsNo').addEventListener('click', async () => { if (!(await askConfirm('The unsaved changes on this device will be deleted.', { title: 'Discard changes?', ok: 'Discard', danger: true }))) return; draftBackup.clear(c.id); $('#restoreBar').innerHTML = ''; });
     } else if (backup && same(backup)) draftBackup.clear(c.id);
 
-    body.addEventListener('input', () => { words(); markDirty(); }); title.addEventListener('input', () => { setTitle(`${title.value.trim() || 'Untitled chapter'} · Editor`); markDirty(); }); note.addEventListener('input', () => { words(); markDirty(); });
+    body.addEventListener('input', () => { words(); markDirty(); }); title.addEventListener('input', () => { setTitle(`${title.value.trim() || 'Untitled chapter'} · Editor`); markDirty(); }); note.addEventListener('input', () => { words(); markDirty(); }); recap?.addEventListener('input', () => { words(); markDirty(); });
     // Paste keeps bold and italics from Google Docs or Word, and drops fonts, colours, links and images.
     body.addEventListener('paste', (e) => {
       e.preventDefault(); const cd = e.clipboardData || window.clipboardData;
