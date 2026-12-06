@@ -103,7 +103,7 @@
   const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
   const FEATURED_KEY = 'sfb.featured';
   /* Payments are paused. Set to true to show gifts and Ink again (gifting.sql and Stripe must be set up). */
-  const PAYMENTS_ON = false;
+  const PAYMENTS_ON = true;
   const noop = () => {};
   let db = null;
   let sessionUid = null;
