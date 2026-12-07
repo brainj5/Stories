@@ -1,446 +1,451 @@
--- =============================================================
--- Stories From Beyond: VIP subscription schema
--- Run once in Supabase SQL Editor (safe to re-run)
--- =============================================================
+// vip.js: Stories From Beyond VIP front end
+// Display only. Every real check (VIP status, gifts, cosmetics, Ink) happens on the server.
+//
+// Setup on any page that needs VIP:
+//   <link rel="stylesheet" href="vip.css">
+//   <script src="vip.js"></script>
+//   await VIP.init(supabaseClient);   // your existing Supabase client
 
--- ---------- Plans (perks live here, not in code) ----------
-create table if not exists public.sub_plans (
-  key text primary key,
-  display_name text not null,
-  stripe_price_id text,
-  monthly_ink int not null default 0,
-  pack_bonus_pct int not null default 0,
-  pack_bonus_min_cents int not null default 0,
-  active boolean not null default true
-);
+const VIP = (() => {
+  let sb = null;
+  let status = { is_vip: false, is_official: false, in_grace: false, level: "none" };
+  let audio = null;
 
-insert into public.sub_plans (key, display_name, stripe_price_id, monthly_ink, pack_bonus_pct, pack_bonus_min_cents)
-values ('reader_premium', 'VIP', null, 800, 10, 1999)
-on conflict (key) do update set
-  display_name = excluded.display_name,
-  monthly_ink = excluded.monthly_ink,
-  pack_bonus_pct = excluded.pack_bonus_pct,
-  pack_bonus_min_cents = excluded.pack_bonus_min_cents;
+  const PRICE_LABEL = "$9.99/month";
 
--- ---------- Stripe customer link ----------
-create table if not exists public.stripe_customers (
-  user_id uuid primary key references auth.users on delete cascade,
-  stripe_customer_id text unique not null,
-  created_at timestamptz not null default now()
-);
+  const GIFTS = {
+    bookmark: { name: "Gilded Bookmark", price: 99 },
+    seal: { name: "Wax Seal", price: 299 },
+    quill: { name: "Golden Quill", price: 799 },
+    book: { name: "First Edition", price: 1999 },
+    library: { name: "The Grand Library", price: 4999 },
+  };
 
--- ---------- Subscriptions (vip now, writer + creator later) ----------
-create table if not exists public.subscriptions (
-  id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references auth.users on delete cascade,
-  type text not null default 'vip' check (type in ('vip', 'writer', 'creator')),
-  plan_key text references public.sub_plans (key),
-  creator_id uuid references auth.users on delete set null,
-  stripe_subscription_id text unique,
-  stripe_price_id text,
-  status text not null default 'incomplete',
-  current_period_end timestamptz,
-  cancel_at_period_end boolean not null default false,
-  loyalty_months int not null default 0,
-  lapsed_at timestamptz,
-  updated_at timestamptz not null default now()
-);
+  const FRAME_MONTHS = { none: 0, bronze: 1, silver: 3, gold: 6, amethyst: 12 };
 
-create unique index if not exists subscriptions_one_vip_per_user
-  on public.subscriptions (user_id) where type = 'vip';
+  // ---------------------------------------------------------------
+  // Status
+  // ---------------------------------------------------------------
+  async function init(client) {
+    sb = client;
+    await refresh();
+    await handleCheckoutReturn();
+    bindLocks(document);
+    return status;
+  }
 
--- ---------- Monthly Ink grants (one per paid invoice) ----------
-create table if not exists public.vip_ink_grants (
-  stripe_invoice_id text primary key,
-  user_id uuid not null references auth.users on delete cascade,
-  amount int not null,
-  created_at timestamptz not null default now()
-);
+  async function refresh() {
+    const { data: sessionData } = await sb.auth.getSession();
+    if (!sessionData.session) {
+      status = { is_vip: false, is_official: false, in_grace: false, level: "none" };
+    } else {
+      const { data, error } = await sb.rpc("my_vip_status");
+      if (!error && data) status = data;
+    }
+    document.documentElement.classList.toggle("is-vip", !!status.is_vip);
+    return status;
+  }
 
--- ---------- Profile cosmetics ----------
-create table if not exists public.profile_cosmetics (
-  user_id uuid primary key references auth.users on delete cascade,
-  name_color text,
-  frame_id text,
-  banner_id text,
-  reading_theme text,
-  updated_at timestamptz not null default now()
-);
+  function isVip() {
+    return !!status.is_vip;
+  }
 
--- ---------- Site roles (official account gets VIP access, no VIP badge) ----------
-create table if not exists public.site_roles (
-  user_id uuid primary key references auth.users on delete cascade,
-  role text not null check (role in ('official', 'moderator')),
-  created_at timestamptz not null default now()
-);
+  function getStatus() {
+    return { ...status };
+  }
 
-insert into public.site_roles (user_id, role)
-select id, 'official' from auth.users where email = 'storiesfrombeyondofficial@gmail.com'
-on conflict (user_id) do update set role = 'official';
+  // After Stripe sends them back, wait for the webhook to mark them VIP
+  async function handleCheckoutReturn() {
+    const params = new URLSearchParams(location.search);
+    if (params.get("status") !== "success") return;
+    for (let i = 0; i < 10 && !isVip(); i++) {
+      await new Promise((r) => setTimeout(r, 1500));
+      await refresh();
+    }
+    toast(isVip()
+      ? "Welcome to VIP! Your 800 Ink is on its way."
+      : "Payment received. Your VIP will turn on in a moment, try refreshing shortly.");
+    history.replaceState(null, "", location.pathname);
+  }
 
--- ---------- VIP gifts flag on your gifts table ----------
--- Change "gifts" if your gift catalog table has another name.
-alter table public.gifts add column if not exists vip_only boolean not null default false;
+  // ---------------------------------------------------------------
+  // Checkout and portal
+  // ---------------------------------------------------------------
+  async function errorCode(error) {
+    try {
+      const body = await error.context.json();
+      return body.error;
+    } catch (_) {
+      return null;
+    }
+  }
 
--- ---------- RLS: users can only read their own rows ----------
-alter table public.sub_plans enable row level security;
-alter table public.stripe_customers enable row level security;
-alter table public.subscriptions enable row level security;
-alter table public.vip_ink_grants enable row level security;
-alter table public.profile_cosmetics enable row level security;
-alter table public.site_roles enable row level security;
+  async function startCheckout(button) {
+    const { data: sessionData } = await sb.auth.getSession();
+    if (!sessionData.session) {
+      toast("Sign in first to become a VIP.");
+      return;
+    }
+    if (button) button.disabled = true;
+    const { data, error } = await sb.functions.invoke("create-vip-checkout", { method: "POST" });
+    if (button) button.disabled = false;
 
-drop policy if exists "plans readable" on public.sub_plans;
-create policy "plans readable" on public.sub_plans for select using (true);
+    if (error) {
+      const code = await errorCode(error);
+      if (code === "ALREADY_VIP") return openPortal();
+      toast("Couldn't start checkout. Please try again.");
+      return;
+    }
+    if (data && data.url) location.href = data.url;
+  }
 
-drop policy if exists "own customer" on public.stripe_customers;
-create policy "own customer" on public.stripe_customers for select using (auth.uid() = user_id);
+  async function openPortal() {
+    const { data, error } = await sb.functions.invoke("vip-portal", { method: "POST" });
+    if (error || !data || !data.url) {
+      toast("Couldn't open your billing page. Please try again.");
+      return;
+    }
+    location.href = data.url;
+  }
 
-drop policy if exists "own subscriptions" on public.subscriptions;
-create policy "own subscriptions" on public.subscriptions for select using (auth.uid() = user_id);
+  // ---------------------------------------------------------------
+  // Upsell modal
+  // ---------------------------------------------------------------
+  function showUpsell(options) {
+    const opts = options || {};
+    closeUpsell();
 
-drop policy if exists "own grants" on public.vip_ink_grants;
-create policy "own grants" on public.vip_ink_grants for select using (auth.uid() = user_id);
+    const backdrop = document.createElement("div");
+    backdrop.className = "vip-modal-backdrop";
+    backdrop.id = "vip-upsell";
 
-drop policy if exists "own cosmetics" on public.profile_cosmetics;
-create policy "own cosmetics" on public.profile_cosmetics for select using (auth.uid() = user_id);
-drop policy if exists "own role" on public.site_roles;
-create policy "own role" on public.site_roles for select using (auth.uid() = user_id);
--- No insert/update policies: only the functions below (and the webhook) write.
+    const modal = document.createElement("div");
+    modal.className = "vip-modal";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-labelledby", "vip-upsell-title");
 
--- =============================================================
--- Ink hook: THE ONE PLACE TO EDIT
--- Point this at however your site stores Ink balances.
--- =============================================================
-create or replace function public.sfb_add_ink(p_user uuid, p_amount int, p_reason text)
-returns void
-language plpgsql
-security definer
-set search_path = public
-as $$
-begin
-  -- EDIT ME: replace with your real Ink balance update
-  update public.profiles set ink_balance = ink_balance + p_amount where id = p_user;
-  if not found then
-    raise exception 'INK_ACCOUNT_NOT_FOUND for %', p_user;
-  end if;
-end;
-$$;
+    const kicker = document.createElement("div");
+    kicker.className = "vip-modal-kicker";
+    kicker.textContent = opts.kicker || "VIP ONLY";
 
--- =============================================================
--- Status helpers
--- =============================================================
-create or replace function public.is_official(p_user uuid)
-returns boolean
-language sql
-stable
-security definer
-set search_path = public
-as $$
-  select exists (
-    select 1 from public.site_roles where user_id = p_user and role = 'official'
-  );
-$$;
+    const title = document.createElement("h2");
+    title.className = "vip-modal-title";
+    title.id = "vip-upsell-title";
+    title.textContent = opts.title || "This is a VIP feature";
 
--- VIP access: paying members plus the official account
-create or replace function public.is_vip(p_user uuid)
-returns boolean
-language sql
-stable
-security definer
-set search_path = public
-as $$
-  select public.is_official(p_user) or exists (
-    select 1 from public.subscriptions
-    where user_id = p_user
-      and type = 'vip'
-      and status in ('active', 'trialing', 'past_due')
-  );
-$$;
+    const text = document.createElement("p");
+    text.className = "vip-modal-text";
+    text.textContent = opts.text || "VIP members get 800 Ink every month, all five VIP gifts, bonus Ink on big packs and profile customization.";
 
--- VIP, or within the 2-week grace after cancelling (cosmetics + badge level kept)
-create or replace function public.vip_or_grace(p_user uuid)
-returns boolean
-language sql
-stable
-security definer
-set search_path = public
-as $$
-  select public.is_vip(p_user) or exists (
-    select 1 from public.subscriptions
-    where user_id = p_user
-      and type = 'vip'
-      and lapsed_at is not null
-      and lapsed_at > now() - interval '14 days'
-  );
-$$;
+    const buy = document.createElement("button");
+    buy.className = "vip-modal-buy";
+    buy.type = "button";
+    buy.textContent = "Become a VIP · " + PRICE_LABEL;
+    buy.addEventListener("click", () => startCheckout(buy));
 
-create or replace function public.vip_level_for_months(p_months int)
-returns text
-language sql
-immutable
-as $$
-  select case
-    when p_months >= 12 then 'amethyst'
-    when p_months >= 6 then 'gold'
-    when p_months >= 3 then 'silver'
-    when p_months >= 1 then 'bronze'
-    else 'none'
-  end;
-$$;
+    const close = document.createElement("button");
+    close.className = "vip-modal-close";
+    close.type = "button";
+    close.textContent = "Not now";
+    close.addEventListener("click", closeUpsell);
 
--- Bonus Ink for an Ink pack purchase. Call this from your Ink webhook.
-create or replace function public.vip_pack_bonus(p_user uuid, p_price_cents int, p_ink int)
-returns int
-language plpgsql
-stable
-security definer
-set search_path = public
-as $$
-declare
-  v_plan public.sub_plans;
-begin
-  if not public.is_vip(p_user) then
-    return 0;
-  end if;
-  select * into v_plan from public.sub_plans where key = 'reader_premium';
-  if v_plan is null or p_price_cents < v_plan.pack_bonus_min_cents then
-    return 0;
-  end if;
-  return floor(p_ink * v_plan.pack_bonus_pct / 100.0)::int;
-end;
-$$;
+    modal.append(kicker, title, text, buy, close);
+    backdrop.append(modal);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) closeUpsell();
+    });
+    backdrop.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeUpsell();
+    });
+    document.body.append(backdrop);
+    buy.focus();
+  }
 
--- =============================================================
--- Webhook functions (service role only)
--- =============================================================
-create or replace function public.vip_sync_subscription(
-  p_user uuid,
-  p_stripe_subscription_id text,
-  p_price_id text,
-  p_status text,
-  p_period_end timestamptz,
-  p_cancel_at_period_end boolean
-)
-returns void
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_ended boolean = p_status in ('canceled', 'unpaid', 'incomplete_expired');
-begin
-  insert into public.subscriptions as s (
-    user_id, type, plan_key, stripe_subscription_id, stripe_price_id,
-    status, current_period_end, cancel_at_period_end, lapsed_at, updated_at
-  )
-  values (
-    p_user, 'vip', 'reader_premium', p_stripe_subscription_id, p_price_id,
-    p_status, p_period_end, p_cancel_at_period_end,
-    case when v_ended then now() else null end, now()
-  )
-  on conflict (user_id) where type = 'vip' do update set
-    stripe_subscription_id = excluded.stripe_subscription_id,
-    stripe_price_id = excluded.stripe_price_id,
-    status = excluded.status,
-    current_period_end = excluded.current_period_end,
-    cancel_at_period_end = excluded.cancel_at_period_end,
-    lapsed_at = case
-      when v_ended then coalesce(s.lapsed_at, now())
-      else s.lapsed_at
-    end,
-    updated_at = now()
-  -- ignore late events from an old, replaced subscription
-  where s.stripe_subscription_id is null
-     or s.stripe_subscription_id = excluded.stripe_subscription_id
-     or not v_ended;
-end;
-$$;
+  function closeUpsell() {
+    const old = document.getElementById("vip-upsell");
+    if (old) old.remove();
+  }
 
--- Called on invoice.paid. Returns false if this invoice was already handled.
-create or replace function public.vip_handle_paid_invoice(
-  p_user uuid,
-  p_stripe_invoice_id text
-)
-returns boolean
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_plan public.sub_plans;
-  v_rows int;
-begin
-  select * into v_plan from public.sub_plans where key = 'reader_premium';
-
-  insert into public.vip_ink_grants (stripe_invoice_id, user_id, amount)
-  values (p_stripe_invoice_id, p_user, v_plan.monthly_ink)
-  on conflict (stripe_invoice_id) do nothing;
-  get diagnostics v_rows = row_count;
-  if v_rows = 0 then
+  // Use before any VIP-only action. Returns true if allowed.
+  function requireVip(title, text) {
+    if (isVip()) return true;
+    showUpsell({ title, text });
     return false;
-  end if;
+  }
 
-  update public.subscriptions set
-    loyalty_months = case
-      when lapsed_at is not null and lapsed_at <= now() - interval '14 days' then 1
-      else loyalty_months + 1
-    end,
-    lapsed_at = null,
-    updated_at = now()
-  where user_id = p_user and type = 'vip';
+  // Anything with data-vip-only (gift buttons) or data-vip-feature (customization)
+  // stays visible to everyone but opens the upsell for non-VIP users.
+  function bindLocks(root) {
+    root.addEventListener("click", (e) => {
+      const el = e.target.closest("[data-vip-only], [data-vip-feature]");
+      if (!el || isVip()) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (el.hasAttribute("data-vip-only")) {
+        const gift = GIFTS[el.dataset.vipOnly];
+        showUpsell({
+          kicker: "VIP GIFT",
+          title: (gift ? gift.name : "This gift") + " is a VIP gift",
+        });
+      } else {
+        showUpsell({
+          kicker: "VIP FEATURE",
+          title: "Profile customization is for VIP members",
+          text: "Get name colors, avatar frames, banners and reading themes, plus 800 Ink every month and all five VIP gifts.",
+        });
+      }
+    }, true);
+  }
 
-  perform public.sfb_add_ink(p_user, v_plan.monthly_ink, 'vip_monthly');
-  return true;
-end;
-$$;
+  // ---------------------------------------------------------------
+  // Ink store helper
+  // pack = { price_cents, base, amount }  e.g. { 999, 1000, 1050 }
+  // ---------------------------------------------------------------
+  function inkPackDisplay(pack) {
+    const vipBonus = isVip() && pack.price_cents >= 1999 ? Math.floor(pack.amount * 0.1) : 0;
+    const total = pack.amount + vipBonus;
+    return {
+      crossedOut: total !== pack.base ? (vipBonus ? pack.amount : pack.base) : null,
+      total,
+      vipBonus,
+    };
+  }
 
--- =============================================================
--- Client-callable functions
--- =============================================================
+  // ---------------------------------------------------------------
+  // Profile cosmetics
+  // ---------------------------------------------------------------
+  function isOfficial() {
+    return !!status.is_official;
+  }
 
--- The signed-in user's own VIP status (only they ever see loyalty info)
-create or replace function public.my_vip_status()
-returns json
-language plpgsql
-stable
-security definer
-set search_path = public
-as $$
-declare
-  v_sub public.subscriptions;
-  v_months int;
-begin
-  if public.is_official(auth.uid()) then
-    return json_build_object('is_vip', true, 'is_official', true, 'in_grace', false, 'level', 'none');
-  end if;
+  function canUseFrame(frameId) {
+    if (!(frameId in FRAME_MONTHS)) return false;
+    if (isOfficial()) return true;
+    return (status.loyalty_months || 0) >= FRAME_MONTHS[frameId];
+  }
 
-  select * into v_sub from public.subscriptions
-  where user_id = auth.uid() and type = 'vip';
+  async function saveCosmetics(choice) {
+    if (!requireVip("Profile customization is for VIP members")) return false;
+    const { error } = await sb.rpc("set_profile_cosmetics", {
+      p_name_color: choice.name_color ?? null,
+      p_frame_id: choice.frame_id ?? null,
+      p_banner_id: choice.banner_id ?? null,
+      p_reading_theme: choice.reading_theme ?? null,
+    });
+    if (error) {
+      const messages = {
+        VIP_REQUIRED: "Your VIP isn't active.",
+        FRAME_LOCKED: "That frame unlocks at a higher loyalty level.",
+      };
+      const key = Object.keys(messages).find((k) => (error.message || "").includes(k));
+      toast(key ? messages[key] : "Couldn't save your changes.");
+      return false;
+    }
+    toast("Saved!");
+    return true;
+  }
 
-  if v_sub is null then
-    return json_build_object('is_vip', false, 'is_official', false, 'in_grace', false, 'level', 'none');
-  end if;
+  // Load public flair for many users at once (e.g. a comment list)
+  async function loadFlair(userIds) {
+    const unique = [...new Set(userIds)].filter(Boolean);
+    if (!unique.length) return {};
+    const { data, error } = await sb.rpc("get_flair", { p_users: unique });
+    if (error || !data) return {};
+    const map = {};
+    data.forEach((row) => { map[row.user_id] = row; });
+    return map;
+  }
 
-  v_months = case
-    when not public.vip_or_grace(auth.uid()) then 0
-    else v_sub.loyalty_months
-  end;
+  // Apply flair to a name element and optional avatar element.
+  // The official account gets its look but keeps its own Official badge, never VIP.
+  function applyFlair(nameEl, avatarEl, flair) {
+    if (!flair) return;
+    if (flair.name_color) nameEl.classList.add("name-" + flair.name_color);
+    if (avatarEl && flair.frame_id && flair.frame_id !== "none") {
+      avatarEl.classList.add("frame-" + flair.frame_id);
+    }
+    if (flair.show_vip_badge && !nameEl.parentElement.querySelector(".vip-badge")) {
+      const badge = document.createElement("span");
+      badge.className = "vip-badge";
+      badge.textContent = "VIP";
+      nameEl.after(" ", badge);
+    }
+  }
 
-  return json_build_object(
-    'is_vip', public.is_vip(auth.uid()),
-    'is_official', false,
-    'in_grace', not public.is_vip(auth.uid()) and public.vip_or_grace(auth.uid()),
-    'grace_ends_at', case when v_sub.lapsed_at is not null then v_sub.lapsed_at + interval '14 days' end,
-    'status', v_sub.status,
-    'current_period_end', v_sub.current_period_end,
-    'cancel_at_period_end', v_sub.cancel_at_period_end,
-    'loyalty_months', v_months,
-    'level', public.vip_level_for_months(v_months)
-  );
-end;
-$$;
+  // ---------------------------------------------------------------
+  // Sound effects (generated in the browser, no audio files needed)
+  // ---------------------------------------------------------------
+  function soundOn() {
+    try {
+      return localStorage.getItem("sfb_gift_sound") !== "off";
+    } catch (_) {
+      return true;
+    }
+  }
 
--- Public flair for a list of users: badges + their chosen look. No membership length.
--- The official account gets cosmetics but shows its Official badge, not VIP.
-drop function if exists public.get_flair(uuid[]);
-create or replace function public.get_flair(p_users uuid[])
-returns table (
-  user_id uuid,
-  is_official boolean,
-  show_vip_badge boolean,
-  name_color text,
-  frame_id text,
-  banner_id text
-)
-language sql
-stable
-security definer
-set search_path = public
-as $$
-  select
-    u.id,
-    public.is_official(u.id),
-    public.vip_or_grace(u.id) and not public.is_official(u.id),
-    case when public.vip_or_grace(u.id) then c.name_color end,
-    case when public.vip_or_grace(u.id) then c.frame_id end,
-    case when public.vip_or_grace(u.id) then c.banner_id end
-  from unnest(p_users) as u (id)
-  left join public.profile_cosmetics c on c.user_id = u.id;
-$$;
+  function setSound(on) {
+    try {
+      localStorage.setItem("sfb_gift_sound", on ? "on" : "off");
+    } catch (_) {
+      // storage blocked, ignore
+    }
+  }
 
-create or replace function public.set_profile_cosmetics(
-  p_name_color text,
-  p_frame_id text,
-  p_banner_id text,
-  p_reading_theme text
-)
-returns void
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_user uuid = auth.uid();
-  v_months int;
-  v_need int;
-begin
-  if v_user is null then
-    raise exception 'NOT_SIGNED_IN';
-  end if;
-  if not public.is_vip(v_user) then
-    raise exception 'VIP_REQUIRED';
-  end if;
+  function ctx() {
+    if (!audio) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      audio = new AC();
+    }
+    if (audio.state === "suspended") audio.resume();
+    return audio;
+  }
 
-  if p_name_color is not null and p_name_color not in ('gold', 'lavender', 'sky', 'mint', 'rose', 'ember') then
-    raise exception 'BAD_NAME_COLOR';
-  end if;
-  if p_banner_id is not null and p_banner_id not in ('library', 'ember', 'forest', 'tide') then
-    raise exception 'BAD_BANNER';
-  end if;
-  if p_reading_theme is not null and p_reading_theme not in ('dark', 'sepia', 'paper', 'contrast') then
-    raise exception 'BAD_THEME';
-  end if;
+  function tone(freq, start, dur, type, vol) {
+    const ac = ctx();
+    if (!ac) return;
+    const t = ac.currentTime + start;
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.type = type || "sine";
+    osc.frequency.setValueAtTime(freq, t);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(vol || 0.2, t + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(gain);
+    gain.connect(ac.destination);
+    osc.start(t);
+    osc.stop(t + dur + 0.05);
+  }
 
-  select loyalty_months into v_months from public.subscriptions where user_id = v_user and type = 'vip';
-  v_need = case p_frame_id
-    when 'none' then 0
-    when 'bronze' then 1
-    when 'silver' then 3
-    when 'gold' then 6
-    when 'amethyst' then 12
-    else null
-  end;
-  if p_frame_id is not null and v_need is null then
-    raise exception 'BAD_FRAME';
-  end if;
-  if p_frame_id is not null and coalesce(v_months, 0) < v_need and not public.is_official(v_user) then
-    raise exception 'FRAME_LOCKED';
-  end if;
+  function noise(start, dur, freq, q, vol) {
+    const ac = ctx();
+    if (!ac) return;
+    const t = ac.currentTime + start;
+    const buffer = ac.createBuffer(1, Math.max(1, Math.floor(ac.sampleRate * dur)), ac.sampleRate);
+    const samples = buffer.getChannelData(0);
+    for (let i = 0; i < samples.length; i++) samples[i] = Math.random() * 2 - 1;
+    const src = ac.createBufferSource();
+    src.buffer = buffer;
+    const filter = ac.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.frequency.value = freq;
+    filter.Q.value = q;
+    const gain = ac.createGain();
+    gain.gain.setValueAtTime(vol, t);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(ac.destination);
+    src.start(t);
+  }
 
-  insert into public.profile_cosmetics (user_id, name_color, frame_id, banner_id, reading_theme, updated_at)
-  values (v_user, p_name_color, p_frame_id, p_banner_id, p_reading_theme, now())
-  on conflict (user_id) do update set
-    name_color = excluded.name_color,
-    frame_id = excluded.frame_id,
-    banner_id = excluded.banner_id,
-    reading_theme = excluded.reading_theme,
-    updated_at = now();
-end;
-$$;
+  const SOUNDS = {
+    bookmark() {
+      noise(0, 0.5, 2500, 0.8, 0.25);
+      tone(1318, 0.9, 0.6, "sine", 0.15);
+      tone(1760, 1.0, 0.8, "sine", 0.12);
+    },
+    seal() {
+      tone(90, 0.45, 0.35, "sine", 0.5);
+      noise(0.45, 0.12, 300, 1, 0.4);
+      noise(0.6, 0.9, 5000, 0.5, 0.06);
+      tone(523, 0.7, 0.5, "triangle", 0.1);
+    },
+    quill() {
+      for (let i = 0; i < 12; i++) noise(i * 0.14, 0.09, 3500 + (i % 3) * 600, 2, 0.18);
+      [784, 988, 1175, 1568].forEach((f, i) => tone(f, 1.6 + i * 0.08, 0.6, "sine", 0.1));
+    },
+    book() {
+      tone(70, 0, 0.4, "sine", 0.5);
+      noise(0.75, 0.5, 1800, 0.7, 0.15);
+      [262, 330, 392, 523].forEach((f) => tone(f, 0.9, 1.8, "triangle", 0.07));
+    },
+    library() {
+      [262, 330, 392, 523, 659, 784].forEach((f, i) => tone(f, i * 0.12, 0.5, "triangle", 0.1));
+      [262, 392, 523, 659].forEach((f) => tone(f, 0.8, 2.4, "sine", 0.06));
+      [1568, 2093, 2637].forEach((f, i) => tone(f, 1.3 + i * 0.1, 0.9, "sine", 0.05));
+    },
+  };
 
--- ---------- Who can call what ----------
-revoke all on function public.sfb_add_ink(uuid, int, text) from public, anon, authenticated;
-revoke all on function public.vip_sync_subscription(uuid, text, text, text, timestamptz, boolean) from public, anon, authenticated;
-revoke all on function public.vip_handle_paid_invoice(uuid, text) from public, anon, authenticated;
-revoke all on function public.vip_pack_bonus(uuid, int, int) from public, anon, authenticated;
-grant execute on function public.sfb_add_ink(uuid, int, text) to service_role;
-grant execute on function public.vip_sync_subscription(uuid, text, text, text, timestamptz, boolean) to service_role;
-grant execute on function public.vip_handle_paid_invoice(uuid, text) to service_role;
-grant execute on function public.vip_pack_bonus(uuid, int, int) to service_role;
+  // ---------------------------------------------------------------
+  // Gift animations
+  // ---------------------------------------------------------------
+  const ART = {
+    bookmark: '<svg class="vip-anim-bookmark" viewBox="0 0 80 112" aria-hidden="true"><path d="M18 4h44v92L40 78 18 96z" fill="#e6b94a"/><path d="M24 10h32v74L40 70 24 84z" fill="none" stroke="#fff2c4" stroke-width="2" opacity="0.6"/><circle cx="40" cy="32" r="8" fill="#5b3fa3"/><path d="M40 96v8" stroke="#7c5cd6" stroke-width="3"/><path d="M34 104h12l-2 6h-8z" fill="#7c5cd6"/></svg>',
+    seal: '<div class="vip-anim-seal"><svg viewBox="0 0 110 110" aria-hidden="true"><path d="M55 6l9 7 11-3 4 10 11 3-1 11 8 8-6 9 3 11-10 5-2 11-11 1-7 9-9-6-10 4-5-10-11-2 1-11-8-8 6-9-3-11 10-5 2-11 11-1z" fill="#5b3fa3"/><circle cx="55" cy="55" r="32" fill="#6b4cc0" stroke="#4a3290" stroke-width="3"/><path d="M37 66h36l-4-20-9 8-5-14-5 14-9-8z" fill="#e6b94a"/><rect x="37" y="68" width="36" height="5" rx="2" fill="#e6b94a"/></svg></div>',
+    quill: '<div class="vip-anim-quill"><svg class="vip-flourish" viewBox="0 0 900 200" preserveAspectRatio="none" aria-hidden="true"><path d="M20 140c80-80 140 40 220-20s120-60 200 0 140 40 220-30 140 10 220 20" fill="none" stroke="#e6b94a" stroke-width="6" stroke-linecap="round"/></svg><svg class="vip-quill" viewBox="0 0 120 116" aria-hidden="true"><path d="M96 6C70 10 46 30 34 62l-6 24 16-18C66 60 86 38 96 6z" fill="#e6b94a"/><path d="M96 6C78 26 56 48 32 80" stroke="#a67c1f" stroke-width="2" fill="none"/><path d="M28 86l-6 14" stroke="#e6b94a" stroke-width="3" stroke-linecap="round"/></svg></div>',
+    book: '<div class="vip-anim-book"><div class="vip-book-glow"></div><div class="vip-book-pages"></div><div class="vip-book-cover"></div></div>',
+    library: '<div class="vip-anim-library"><svg class="vip-shelf" viewBox="0 0 300 640" preserveAspectRatio="none" aria-hidden="true"><rect width="300" height="640" fill="#2a1f4d"/><path d="M0 160h300M0 320h300M0 480h300" stroke="#e6b94a" stroke-width="6"/><path d="M30 160v-70M60 160v-90M90 160v-60M150 160v-80M190 160v-70M240 160v-90M40 320v-80M80 320v-60M130 320v-90M200 320v-70M260 320v-80M30 480v-70M100 480v-90M160 480v-60M220 480v-80" stroke="#c9a2ff" stroke-width="18"/></svg><svg class="vip-shelf" viewBox="0 0 300 640" preserveAspectRatio="none" aria-hidden="true"><rect width="300" height="640" fill="#2a1f4d"/><path d="M0 160h300M0 320h300M0 480h300" stroke="#e6b94a" stroke-width="6"/><path d="M30 160v-80M80 160v-60M130 160v-90M200 160v-70M260 160v-80M40 320v-70M90 320v-90M150 320v-60M220 320v-80M60 480v-80M120 480v-70M190 480v-90M250 480v-60" stroke="#f3d27e" stroke-width="18"/></svg></div><svg class="vip-library-star" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1l3 7 8 1-6 5 2 8-7-4-7 4 2-8-6-5 8-1z" fill="#e6b94a"/></svg>',
+  };
 
-grant execute on function public.my_vip_status() to authenticated;
-grant execute on function public.set_profile_cosmetics(text, text, text, text) to authenticated;
-grant execute on function public.get_flair(uuid[]) to anon, authenticated;
-grant execute on function public.is_vip(uuid) to authenticated;
-grant execute on function public.is_official(uuid) to anon, authenticated;
+  // Play a VIP gift. Call this after the server confirms the gift was sent,
+  // and for everyone reading the chapter when a gift arrives.
+  // opts = { senderName, anonymous }
+  function playGift(giftKey, opts) {
+    const gift = GIFTS[giftKey];
+    if (!gift) return;
+    const options = opts || {};
+
+    const old = document.getElementById("vip-stage");
+    if (old) old.remove();
+
+    const stage = document.createElement("div");
+    stage.className = "vip-stage";
+    stage.id = "vip-stage";
+    stage.setAttribute("role", "status");
+    stage.innerHTML = ART[giftKey];
+
+    const label = document.createElement("div");
+    label.className = "vip-stage-label";
+    const who = document.createElement("strong");
+    who.textContent = options.anonymous ? "Someone" : (options.senderName || "A reader");
+    label.append(who, " sent a " + gift.name);
+    stage.append(label);
+
+    document.body.append(stage);
+    if (soundOn()) SOUNDS[giftKey]();
+    setTimeout(() => stage.remove(), 3700);
+  }
+
+  // ---------------------------------------------------------------
+  // Toast
+  // ---------------------------------------------------------------
+  function toast(message) {
+    const old = document.getElementById("vip-toast");
+    if (old) old.remove();
+    const el = document.createElement("div");
+    el.className = "vip-toast";
+    el.id = "vip-toast";
+    el.setAttribute("role", "status");
+    el.textContent = message;
+    document.body.append(el);
+    setTimeout(() => el.remove(), 4000);
+  }
+
+  return {
+    GIFTS,
+    init,
+    refresh,
+    isVip,
+    isOfficial,
+    getStatus,
+    startCheckout,
+    openPortal,
+    showUpsell,
+    closeUpsell,
+    requireVip,
+    inkPackDisplay,
+    canUseFrame,
+    saveCosmetics,
+    loadFlair,
+    applyFlair,
+    playGift,
+    soundOn,
+    setSound,
+    toast,
+  };
+})();
+
+window.VIP = VIP;
