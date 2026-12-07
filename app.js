@@ -542,6 +542,8 @@
     },
     byId: (id) => gifting.catalog.find((g) => g.id === id),
     tier: (t) => gifting.catalog.filter((g) => g.tier === t),
+    /** For now only the official account's stories take gifts (writer payouts aren't open yet). The database enforces this too. */
+    openFor: (n) => !!(n && api.users.byId(n.author_id)?.official),
     async send({ giftId, novelId, chapterId, anonymous, note }) {
       const res = await must(sb.rpc('send_gift', { p_gift: giftId, p_novel: novelId, p_chapter: chapterId || null, p_anonymous: !!anonymous, p_note: note || null }));
       gifting.ink = res.ink_left;
@@ -894,7 +896,7 @@
     const a = api.users.byId(n.author_id); const st = api.novels.stats(n);
     const following = me ? api.subscriptions.has(me.id, n.id) : false;
     const faved = me ? api.favorites.has(me.id, n.id) : false;
-    const canGift = gifting.ready && !mine && api.novels.isPublic(n);
+    const canGift = gifting.ready && gifting.openFor(n) && !mine && api.novels.isPublic(n);
     const asc = query.sort === 'asc';
     const { chs, states, doneCount, overall, started, resumeIdx, caughtUp } = seriesProgress(me, n);
     const list = asc ? chs : [...chs].reverse();
@@ -920,7 +922,7 @@
         <div class="series-top">${thumb(n, { badge: false })}
           <div><div class="chip-set" style="margin-bottom:8px">${n.genres.map((g) => `<a class="chip" href="#/browse?genre=${encodeURIComponent(g)}">${esc(g)}</a>`).join('')}</div>
             <h1>${esc(n.title)}${maturityBadge(n)}</h1><div class="by">by <a href="#/u/${esc(a.username)}">${nm(a)}</a></div>
-            <div class="series-meta">${features.sql && api.reviews.summary(n.id).count ? `<a href="#rvSection" class="sm-rate" data-jump="rvSection">${stars(api.reviews.summary(n.id).avg, { small: true })}<b>${ratingText(api.reviews.summary(n.id).avg)}</b> (${api.reviews.summary(n.id).count})</a>` : ''}<span><b>${compact(st.subs)}</b> ${pl(st.subs, 'follower')}</span><span><b>${compact(st.views)}</b> ${pl(st.views, 'view')}</span><span><b>${compact(st.likes)}</b> ${pl(st.likes, 'like')}</span>${gifting.ready ? `<span class="gift-pill" id="giftCount">${giftCountText(n.gift_count)}</span>` : ''}<span>${n.status === 'completed' ? '<b>Completed</b>' : n.update_day === null ? '<b>Ongoing</b>' : `Updates <b>${DAYS_LONG[n.update_day]}s</b>`}</span></div>
+            <div class="series-meta">${features.sql && api.reviews.summary(n.id).count ? `<a href="#rvSection" class="sm-rate" data-jump="rvSection">${stars(api.reviews.summary(n.id).avg, { small: true })}<b>${ratingText(api.reviews.summary(n.id).avg)}</b> (${api.reviews.summary(n.id).count})</a>` : ''}<span><b>${compact(st.subs)}</b> ${pl(st.subs, 'follower')}</span><span><b>${compact(st.views)}</b> ${pl(st.views, 'view')}</span><span><b>${compact(st.likes)}</b> ${pl(st.likes, 'like')}</span>${gifting.ready && gifting.openFor(n) ? `<span class="gift-pill" id="giftCount">${giftCountText(n.gift_count)}</span>` : ''}<span>${n.status === 'completed' ? '<b>Completed</b>' : n.update_day === null ? '<b>Ongoing</b>' : `Updates <b>${DAYS_LONG[n.update_day]}s</b>`}</span></div>
             ${nextLine}
             <div class="series-cta">
               ${chs.length ? `<a class="btn btn-primary btn-lg" href="#/novel/${esc(n.slug)}/ch/${started ? resumeIdx + 1 : 1}">${!started ? 'Read first chapter' : caughtUp ? `Reread · Ch. ${resumeIdx + 1}` : `Continue · Ch. ${resumeIdx + 1}`}</a>` : '<span></span>'}
@@ -942,7 +944,7 @@
           <h2 style="font-size:var(--t-md);margin:24px 0 8px">About</h2>
           <p class="series-syn clamp" id="syn">${esc(n.synopsis) || '<span class="muted">No synopsis yet.</span>'}</p><button class="series-more" id="synMore">Read more</button>
           <div class="chip-set" style="margin-top:12px">${n.tags.map((t) => `<a class="chip" href="#/browse?q=${encodeURIComponent(t)}">#${esc(t)}</a>`).join('')}</div>
-          ${gifting.ready ? '<section class="supporters" id="supporters" aria-labelledby="supTitle"><div class="sup-head"><h2 id="supTitle">Top supporters</h2></div><p class="muted small">Loading…</p></section>' : ''}
+          ${gifting.ready && gifting.openFor(n) ? '<section class="supporters" id="supporters" aria-labelledby="supTitle"><div class="sup-head"><h2 id="supTitle">Top supporters</h2></div><p class="muted small">Loading…</p></section>' : ''}
           <a class="author-row" href="#/u/${esc(a.username)}">${crownedAvatar(a)}<div><div class="n">${nm(a)}</div><div class="b">${esc(a.bio) || 'No bio yet.'}</div></div></a>
           ${mine ? `<a class="btn btn-ghost btn-block" style="margin-top:14px" href="#/studio/novel/${n.id}">Edit in Studio</a>` : ''}
           ${features.sql && !mine ? `<button type="button" class="report-link" data-report="novel" data-report-id="${esc(n.id)}" data-report-label="${esc(n.title)}">${ICON_FLAG}Report this series</button>` : ''}
@@ -960,7 +962,7 @@
       catch (err) { toast(err.message); $$('#qrSeries button').forEach((x) => { x.disabled = false; }); }
     });
 
-    if (gifting.ready) paintSupporters(n, $('#supporters'), mine);
+    if (gifting.ready && gifting.openFor(n)) paintSupporters(n, $('#supporters'), mine);
     const afterGift = ({ chapterId } = {}) => {
       $('#giftCount').textContent = giftCountText(n.gift_count);
       if (chapterId) { const el = $(`[data-row-gifts="${chapterId}"]`); if (el) el.textContent = ` · ${giftCountText(api.chapters.byId(chapterId).gift_count)}`; }
@@ -1099,7 +1101,7 @@
           ${idx + 1 < chs.length ? `<a href="#/novel/${esc(n.slug)}/ch/${idx + 2}" data-next="${idx + 1}">Next chapter</a>` : ''}
         </div>
         ${rateBlock(c)}
-        ${!gifting.ready ? '' : mine
+        ${!gifting.ready || !gifting.openFor(n) ? '' : mine
           ? `<div class="gift-band mine"><span class="gb-art">${giftSvg('candle', 40)}</span><div class="gb-t"><b>Gifts on this chapter</b><span data-gift-count="${c.id}">${giftCountText(c.gift_count, 'No gifts yet')}</span></div></div>`
           : `<div class="gift-band"><span class="gb-art">${giftSvg('candle', 40)}</span><div class="gb-t"><b>Enjoyed this chapter?</b><span>Send ${esc(a.name)} a gift. <span class="gb-count" data-gift-count="${c.id}">${c.gift_count ? giftCountText(c.gift_count) + ' so far.' : ''}</span></span></div><button type="button" class="gb-btn" data-gift="${c.id}">${ICON_GIFT}Send a gift</button></div>`}
         <section class="ep-comments" id="cmts-${c.id}"></section>
@@ -1490,10 +1492,11 @@
     if (!requireAuth('/studio')) return;
     setTitle('Studio'); const me = auth.current(); const list = api.novels.byAuthor(me.id);
     app.innerHTML = `<header class="studio-head"><div><h1>Studio</h1><p class="lead">Your series, drafts and chapters.</p></div><button class="btn btn-primary" id="newNovel">New series</button></header>
+      ${me.official ? '' : '<div class="pub-state" role="status" style="margin-bottom:16px"><b>Publishing isn’t open to everyone yet.</b> Only the Stories From Beyond account can publish for now. You can still write and save drafts, and they’ll be ready when publishing opens.</div>'}
       ${features.sql ? '' : '<div class="pub-state" role="status" style="margin-bottom:16px"><b>Some Studio tools are switched off.</b> Run <b>supabase-update-nov-2026.sql</b> in the Supabase SQL Editor to turn on scheduling, cover uploads, maturity ratings, reviews, reports and writer notifications.</div>'}
-      ${gifting.ready ? '<section class="card gift-earn" id="giftEarn" aria-labelledby="geTitle"><h2 id="geTitle">Gifts</h2><p class="muted small">Loading…</p></section>' : ''}
+      ${gifting.ready && me.official ? '<section class="card gift-earn" id="giftEarn" aria-labelledby="geTitle"><h2 id="geTitle">Gifts</h2><p class="muted small">Loading…</p></section>' : ''}
       <ul class="st-rows">${list.map((n) => { const all = api.novels.all(n.id); const pub = all.filter((c) => c.status === 'published'); const live = api.novels.isPublic(n); const drafts = all.length - pub.length; return `<li>${thumb(n, { sm: true, badge: false })}<div><a class="t" href="#/studio/novel/${n.id}">${esc(n.title || 'Untitled series')}</a><div class="m"><span class="badge ${live ? 'badge-live' : 'badge-draft'}">${live ? (n.status === 'completed' ? 'COMPLETED' : 'LIVE') : 'DRAFT'}</span><span>${pub.length} published${drafts ? ` · ${drafts} draft${drafts > 1 ? 's' : ''}` : ''}</span><span>${compact(api.novels.subscribers(n))} ${pl(api.novels.subscribers(n), 'follower')}</span>${gifting.ready ? `<span>${giftCountText(n.gift_count)}</span>` : ''}${features.sql && api.reviews.summary(n.id).count ? `<span>★ ${ratingText(api.reviews.summary(n.id).avg)} (${api.reviews.summary(n.id).count})</span>` : ''}<span>${n.update_day !== null ? DAYS_LONG[n.update_day] + 's' : 'no release day'}</span>${features.sql && db.upcoming[n.id] ? `<span class="sched-note">Next: ${esc(fmtWhen(db.upcoming[n.id].at))}${db.upcoming[n.id].queued > 1 ? ` · ${db.upcoming[n.id].queued} queued` : ''}</span>` : ''}</div></div><div class="a"><a class="btn btn-soft btn-sm" href="#/studio/novel/${n.id}">Manage</a>${live ? `<a class="btn btn-ghost btn-sm" href="#/novel/${esc(n.slug)}">View</a>` : ''}</div></li>`; }).join('') || `<li style="display:block"><div class="empty"><h3>Start your first series</h3><p>Create a series, add chapters, publish when ready. Drafts stay private.</p><button class="btn" id="newNovel2">New series</button></div></li>`}</ul>`;
-    if (gifting.ready) paintEarnings(me, $('#giftEarn'));
+    if (gifting.ready && me.official) paintEarnings(me, $('#giftEarn'));
     const create = async () => { const n = await api.novels.create(me.id); go(`/studio/novel/${n.id}`); };
     $('#newNovel').addEventListener('click', create); $('#newNovel2')?.addEventListener('click', create);
   });
@@ -1665,6 +1668,7 @@
 
   /** Ask the database whether this writer may publish (bans, rules, new-account wait). The database enforces the same check. */
   async function checkCanPublish() {
+    if (!auth.current()?.official) { toast('Publishing is only open to the Stories From Beyond account for now. Your drafts are saved.'); return false; }
     let res = await must(sb.rpc('publish_check'));
     if (res && res.code === 'rules') {
       if (!(await askRules())) { toast('You need to agree to the community rules before publishing.'); return false; }
@@ -3022,7 +3026,7 @@
       <h2>For writers: scheduling</h2>
       <p>In the Studio, choose <b>Schedule</b> on a draft to pick when it goes live, or <b>Schedule drafts</b> to queue several on a regular rhythm. Scheduled chapters keep saving as you edit, and your followers are notified the moment they go live.</p>
       ${PAYMENTS_ON ? `<h2>Gifts and Ink</h2>
-      <p>Ink is what you use to send gifts to writers. Writers keep 60% of every gift. Ink has no cash value and can’t be cashed out or transferred. Unspent Ink packs can be refunded within 14 days if none of the pack has been used. See <a href="#/ink">Ink</a> for the details.</p>` : ''}
+      <p>Ink is what you use to send gifts to stories. For now, gifts can only be sent to Stories From Beyond’s own stories, and they support the site. Ink has no cash value and can’t be cashed out or transferred. Unspent Ink packs can be refunded within 14 days if none of the pack has been used. See <a href="#/ink">Ink</a> for the details.</p>` : ''}
       <h2>Contact</h2>
       <p>Questions or account problems: <a href="mailto:storiesfrombeyondofficial@gmail.com">storiesfrombeyondofficial@gmail.com</a>.</p></div>`;
   });
@@ -3086,6 +3090,7 @@
     if (!gifting.ready) { toast('Gifting isn’t switched on yet.'); return; }
     const me = auth.current(); const author = api.users.byId(novel.author_id);
     if (me.id === novel.author_id) { toast('You can’t send gifts to your own series.'); return; }
+    if (!gifting.openFor(novel)) { toast('Gifts aren’t open on this story yet.'); return; }
     const st = { target: chapter ? 'chapter' : 'series', tier: 2, pick: null, anon: false, note: '', busy: false };
     st.pick = (gifting.tier(2)[1] || gifting.tier(2)[0] || gifting.catalog[0]).id;
 
@@ -3108,7 +3113,7 @@
           <label class="gs-check"><input type="checkbox" id="gsAnon" ${st.anon ? 'checked' : ''}> Send anonymously</label>
           <label class="gs-check"><input type="checkbox" id="gsSound" ${sfx.on() ? 'checked' : ''}> Gift sounds</label>
         </div>
-        <p class="gs-fine">${st.anon ? 'You’ll show as Anonymous on the Supporter Wall.' : 'Your name will show on the Supporter Wall.'} ${esc(author?.name || 'The writer')} ${author?.official ? 'runs this site.' : 'keeps 60% of every gift.'}</p>
+        <p class="gs-fine">${st.anon ? 'You’ll show as Anonymous on the Supporter Wall.' : 'Your name will show on the Supporter Wall.'} Gifts support Stories From Beyond.</p>
         <div class="gs-actions">
           <button class="btn btn-ghost" value="cancel" formnovalidate>Cancel</button>
           ${enough ? `<button class="btn btn-primary" type="button" id="gsSend" ${st.busy ? 'disabled' : ''}>Send ${esc(g.name)} · ${g.cost.toLocaleString()} Ink</button>` : `<a class="btn btn-primary" href="#/ink" id="gsGet">Not enough Ink · Get more</a>`}
@@ -3260,7 +3265,7 @@
     if (!gifting.ready) { app.innerHTML = '<div class="page"><h1>Gifts are coming soon</h1><p class="muted">Sending gifts to writers isn’t open yet. Nothing can be bought right now, and you haven’t been charged for anything.</p><a class="btn btn-ghost btn-sm" href="#/browse">Browse series</a></div>'; return; }
     await gifting.refreshWallet();
     app.innerHTML = `<div class="ink-page">
-      <header class="studio-head"><div><h1>Ink</h1><p class="lead">Ink is how you send gifts to writers. Writers keep 60% of every gift.</p></div>
+      <header class="studio-head"><div><h1>Ink</h1><p class="lead">Ink is how you send gifts to stories on Stories From Beyond. Gifts support the site.</p></div>
         <div class="ink-balance"><span>Your balance</span><b id="inkBal">${ICON_DROP}${gifting.ink.toLocaleString()}</b></div></header>
       ${status === 'paid' ? '<div class="pub-state live" id="inkStatus" role="status">Payment received. Adding your Ink…</div>' : status === 'canceled' ? '<div class="pub-state" role="status">Checkout canceled. You weren’t charged.</div>' : ''}
       <ul class="ink-packs">${gifting.packs.map((p) => `<li>
