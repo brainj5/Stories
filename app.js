@@ -166,6 +166,8 @@
     };
     if (PAYMENTS_ON) { try { await gifting.load(); } catch { gifting.ready = false; } } // the site still works if gifting.sql hasn't been run
     else gifting.ready = false;
+    if (PAYMENTS_ON) { try { await vip.load(); } catch { vip.ready = false; } } // the site still works if vip_schema.sql hasn't been run
+    else vip.ready = false;
   }
 
   const GENRES = ['Fantasy', 'Romance', 'Mystery', 'Sci-fi', 'Thriller', 'Drama', 'Horror', 'Slice of life', 'Historical', 'Comedy'];
@@ -541,7 +543,7 @@
       gifting.ink = data?.ink || 0; return gifting.ink;
     },
     byId: (id) => gifting.catalog.find((g) => g.id === id),
-    tier: (t) => gifting.catalog.filter((g) => g.tier === t),
+    tier: (t) => gifting.catalog.filter((g) => g.tier === t && (!g.vip_only || vip.ready)),
     /** For now only the official account's stories take gifts (writer payouts aren't open yet). The database enforces this too. */
     openFor: (n) => !!(n && api.users.byId(n.author_id)?.official),
     async send({ giftId, novelId, chapterId, anonymous, note }) {
@@ -567,6 +569,77 @@
       location.href = data.url;
     },
   };
+
+  /* 3c. VIP membership ------------------------------------------------------
+     Who is VIP, loyalty levels, monthly Ink and every perk live in Supabase (vip_schema.sql) and Stripe.
+     The browser only shows them and asks the server to act. Until vip_schema.sql has been run (or if the
+     plan is switched off in sub_plans), vip.ready stays false and every VIP part of the site stays hidden. */
+  const VIP_PRICE = '$9.99';
+  const VIP_PACK_MIN_CENTS = 1999; // the +10% VIP bonus applies to the $19.99 and $49.99 packs
+  const VIP_NAME_COLORS = [['gold', 'Gold'], ['lavender', 'Lavender'], ['sky', 'Sky'], ['mint', 'Mint'], ['rose', 'Rose'], ['ember', 'Ember']];
+  const VIP_FRAMES = [['none', 'None', 0], ['bronze', 'Bronze', 1], ['silver', 'Silver', 3], ['gold', 'Gold', 6], ['amethyst', 'Amethyst', 12]];
+  const VIP_BANNERS = [['none', 'None'], ['library', 'Midnight Library'], ['ember', 'Ember Dusk'], ['forest', 'Deep Forest'], ['tide', 'Night Tide']];
+  const VIP_LEVELS = [['bronze', 'Bronze', 1, '1 month'], ['silver', 'Silver', 3, '3 months'], ['gold', 'Gold', 6, '6 months'], ['amethyst', 'Amethyst', 12, '12 months']];
+  const VIP_READER_THEMES = new Set(['midnight', 'forest']);
+  const ICON_VIP = '<svg class="ico-vip" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h18l-2-10-5 4-2-7-2 7-5-4z" fill="currentColor"/></svg>';
+  const vip = {
+    ready: false, me: null, flair: new Map(),
+    async load() {
+      const ids = (db?.users || []).map((u) => u.id);
+      const chunks = []; for (let i = 0; i < ids.length; i += 500) chunks.push(ids.slice(i, i + 500));
+      const [plan, st, ...fl] = await Promise.all([
+        sb.from('sub_plans').select('key, active').eq('key', 'reader_premium').maybeSingle(),
+        sessionUid ? sb.rpc('my_vip_status') : Promise.resolve({ data: null, error: null }),
+        ...chunks.map((c) => sb.rpc('get_flair', { p_users: c })),
+      ]);
+      if (plan.error || !plan.data?.active || st.error || fl.some((r) => r.error)) { vip.ready = false; vip.me = null; vip.flair = new Map(); return; }
+      const flair = new Map(); fl.forEach((r) => (r.data || []).forEach((row) => flair.set(row.user_id, row)));
+      vip.flair = flair;
+      vip.me = st.data || { is_vip: false, is_official: false, in_grace: false, level: 'none', loyalty_months: 0 };
+      vip.ready = true;
+    },
+    isVip: () => !!(vip.ready && vip.me?.is_vip),
+    isOfficial: () => !!(vip.ready && vip.me?.is_official),
+    /** Public look for a user: VIP badge (never for the official account), name color, frame, banner. No membership length. */
+    flairOf: (u) => (vip.ready && u ? vip.flair.get(u.id) || null : null),
+    canUseFrame(id) {
+      const f = VIP_FRAMES.find((x) => x[0] === id); if (!f || !vip.isVip()) return false;
+      return vip.isOfficial() || (vip.me.loyalty_months || 0) >= f[2];
+    },
+    /** Extra Ink a VIP gets on this pack. The server adds it after payment; this is only for display. */
+    packBonus: (p) => (vip.isVip() && p.price_cents >= VIP_PACK_MIN_CENTS ? Math.floor(p.ink * 0.1) : 0),
+    async call(fn) {
+      const { data, error } = await sb.functions.invoke(fn, { body: {} });
+      if (error) { let code = ''; try { code = (await error.context?.json?.())?.error || ''; } catch {} return { error: code || 'FAILED' }; }
+      return { data };
+    },
+    async checkout() {
+      const res = await vip.call('create-vip-checkout');
+      if (res.error === 'ALREADY_VIP') return vip.portal();
+      if (res.error || !res.data?.url) throw new Error('VIP checkout isn’t available right now. Try again in a moment.');
+      location.href = res.data.url;
+    },
+    async portal() {
+      const res = await vip.call('vip-portal');
+      if (res.error || !res.data?.url) throw new Error('Couldn’t open your billing page. Try again in a moment.');
+      location.href = res.data.url;
+    },
+    async saveLook(look) {
+      const { error } = await sb.rpc('set_profile_cosmetics', {
+        p_name_color: look.name_color || null,
+        p_frame_id: look.frame_id && look.frame_id !== 'none' ? look.frame_id : 'none',
+        p_banner_id: look.banner_id && look.banner_id !== 'none' ? look.banner_id : null,
+        p_reading_theme: null,
+      });
+      if (error) {
+        const m = error.message || '';
+        throw new Error(/VIP_REQUIRED/.test(m) ? 'Your VIP isn’t active.' : /FRAME_LOCKED/.test(m) ? 'That frame unlocks at a higher loyalty level.' : 'Couldn’t save your look. Try again.');
+      }
+      await vip.load();
+    },
+  };
+  /** Extra avatar class for a VIP frame (or ''). */
+  const avFrame = (u) => { const f = vip.flairOf(u)?.frame_id; return f && f !== 'none' ? ` fr-${esc(f)}` : ''; };
 
   /* 4. Auth (Supabase Auth: email + password) ------------------------------ */
   /** Make sure a signed-in user has a profile row (the database trigger normally creates it). */
@@ -633,11 +706,12 @@
     const unread = u ? api.notifications.unread(u.id) + api.friends.incoming(u.id).length : 0;
     $('#accountMenu').innerHTML = u
       ? `<a class="bell" href="#/notifications" aria-label="Notifications${unread ? `, ${unread} unread` : ''}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>${unread ? `<span class="dot">${unread > 9 ? '9+' : unread}</span>` : ''}</a>
-         <button type="button" class="avatar am-btn" id="amBtn" aria-haspopup="true" aria-expanded="false" aria-controls="amPanel" aria-label="Account menu">${esc(initials(u.name))}</button>
+         <button type="button" class="avatar am-btn${avFrame(u)}" id="amBtn" aria-haspopup="true" aria-expanded="false" aria-controls="amPanel" aria-label="Account menu">${esc(initials(u.name))}</button>
          <div class="am-panel" id="amPanel" hidden>
-           <a class="am-item am-profile" href="#/u/${esc(u.username)}"><span class="avatar" aria-hidden="true">${esc(initials(u.name))}</span><span class="am-who"><span class="am-name">${nm(u)}</span><span class="am-sub">View profile</span></span></a>
+           <a class="am-item am-profile" href="#/u/${esc(u.username)}"><span class="avatar${avFrame(u)}" aria-hidden="true">${esc(initials(u.name))}</span><span class="am-who"><span class="am-name">${nm(u)}</span><span class="am-sub">View profile</span></span></a>
            <div class="am-div" role="separator"></div>
            ${gifting.ready ? `<a class="am-item am-ink" href="#/ink"><span>Ink</span><span class="ink-pill">${ICON_DROP}${gifting.ink.toLocaleString()}</span></a>` : ''}
+           ${vip.ready ? `<a class="am-item am-vip" href="#/vip"><span>${ICON_VIP}VIP</span>${vip.isVip() ? '<span class="vip-tag">Active</span>' : ''}</a>` : ''}
            ${features.mod ? '<a class="am-item" href="#/mod">Moderation</a>' : ''}
            <a class="am-item" href="#/settings">Settings</a>
            <div class="am-theme"><span id="amThemeLbl">Theme</span>${themeSeg('amThemeLbl')}</div>
@@ -648,6 +722,7 @@
          </div>`
       : `<a class="btn btn-ghost btn-sm" href="#/login">Log in</a><a class="btn btn-sm" href="#/signup">Sign up</a>`;
     $$('[data-auth="in"]').forEach((el) => { el.style.display = u ? '' : 'none'; });
+    $$('[data-vip-link]').forEach((el) => { el.hidden = !vip.ready; });
     $$('.topnav a').forEach((a) => { const h = a.getAttribute('href').slice(1); a.classList.toggle('active', h === '/' ? path === '/' : path.startsWith(h)); });
   }
   function requireAuth(next) { if (auth.current()) return true; go('/login?next=' + encodeURIComponent(next || parseHash().path)); return false; }
@@ -705,8 +780,13 @@
   const ICON_PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg>';
   const chev = (dir) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${dir < 0 ? 'M15 18l-6-6 6-6' : 'M9 6l6 6-6 6'}"/></svg>`;
   /** A display name, with a check badge for official accounts (set in Supabase, not editable by users). */
-  const nm = (u) => `${esc(u?.name || 'Deleted user')}${u?.official ? '<span class="official" title="Official Stories From Beyond account" aria-label="Official account"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.6 2.2 3.4-.3.9 3.3 3 1.7-1.2 3.1 1.2 3.1-3 1.7-.9 3.3-3.4-.3L12 22l-2.6-2.2-3.4.3-.9-3.3-3-1.7L3.3 12 2.1 8.9l3-1.7.9-3.3 3.4.3z" fill="currentColor"/><path d="M8 12.2l2.7 2.6L16 9.6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>' : ''}`;
-  const userLink = (u) => `<a class="avatar" href="#/u/${esc(u.username)}" aria-label="${esc(u.name)}'s profile">${esc(initials(u.name))}</a>`;
+  const OFFICIAL_BADGE = '<span class="official" title="Official Stories From Beyond account" aria-label="Official account"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.6 2.2 3.4-.3.9 3.3 3 1.7-1.2 3.1 1.2 3.1-3 1.7-.9 3.3-3.4-.3L12 22l-2.6-2.2-3.4.3-.9-3.3-3-1.7L3.3 12 2.1 8.9l3-1.7.9-3.3 3.4.3z" fill="currentColor"/><path d="M8 12.2l2.7 2.6L16 9.6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>';
+  /** A user's display name with their VIP name color and badge. The official account shows its Official badge, never VIP. */
+  const nm = (u) => {
+    const f = vip.flairOf(u); const name = esc(u?.name || 'Deleted user');
+    return `${f?.name_color ? `<span class="nc nc-${esc(f.name_color)}">${name}</span>` : name}${u?.official ? OFFICIAL_BADGE : ''}${f?.show_vip_badge ? '<span class="vip-tag" title="VIP member">VIP</span>' : ''}`;
+  };
+  const userLink = (u) => `<a class="avatar${avFrame(u)}" href="#/u/${esc(u.username)}" aria-label="${esc(u.name)}'s profile">${esc(initials(u.name))}</a>`;
 
   route('/', async ({ app }) => {
     setTitle(''); document.body.classList.add('home');
@@ -1030,6 +1110,7 @@
     if (!chs[startIdx]) return notFound(app, 'That chapter does not exist.');
     const upcoming = features.sql ? db.upcoming[n.id] : null;
     const a = api.users.byId(n.author_id); const p = prefs.get();
+    if (VIP_READER_THEMES.has(p.theme) && !vip.isVip()) p.theme = 'auto'; // VIP reading themes end with VIP
     const following = () => (me ? api.subscriptions.has(me.id, n.id) : false);
     document.body.classList.add('reading');
 
@@ -1051,7 +1132,9 @@
           <button data-v="auto" aria-pressed="${p.theme === 'auto'}"><span class="sw sw-auto"></span>Auto</button>
           <button data-v="light" aria-pressed="${p.theme === 'light'}"><span class="sw" style="background:#fff"></span>Light</button>
           <button data-v="sepia" aria-pressed="${p.theme === 'sepia'}"><span class="sw" style="background:#f3ead8"></span>Sepia</button>
-          <button data-v="dark" aria-pressed="${p.theme === 'dark'}"><span class="sw" style="background:#121317"></span>Dark</button></div>
+          <button data-v="dark" aria-pressed="${p.theme === 'dark'}"><span class="sw" style="background:#121317"></span>Dark</button>${vip.ready ? `
+          <button data-v="midnight" data-vip-theme aria-pressed="${p.theme === 'midnight'}"><span class="sw" style="background:#1d1836"></span>Midnight<span class="vip-tag sm">VIP</span></button>
+          <button data-v="forest" data-vip-theme aria-pressed="${p.theme === 'forest'}"><span class="sw" style="background:#14261d"></span>Forest<span class="vip-tag sm">VIP</span></button>` : ''}</div>
           <p class="rd-hint">Auto matches the site theme from your account menu.</p></div>
         <div class="grp"><div class="lbl">Text size</div><div class="stepper"><button id="szDown" aria-label="Smaller text">A−</button><output id="szOut">${p.size}px</output><button id="szUp" aria-label="Larger text">A+</button></div></div>
         <div class="grp"><div class="lbl">Line spacing</div><div class="seg" id="segLh"><button data-v="tight" aria-pressed="${p.lh === 'tight'}">Tight</button><button data-v="normal" aria-pressed="${p.lh === 'normal'}">Normal</button><button data-v="loose" aria-pressed="${p.lh === 'loose'}">Loose</button></div></div>
@@ -1115,7 +1198,7 @@
       host.innerHTML = `<h2>Comments <span class="c">${list.length}</span></h2>
         ${me ? `<form class="c-form" data-ch="${c.id}"><label class="sr-only" for="cb-${c.id}">Comment on chapter ${c.chapter_number}</label><textarea id="cb-${c.id}" placeholder="Leave a comment on this chapter" maxlength="2000" required></textarea><div class="row"><button class="btn btn-sm" type="submit">Post</button></div></form>`
              : `<div class="c-login"><a href="#/login?next=${encodeURIComponent(parseHash().path)}">Log in</a> to comment on this chapter.</div>`}
-        ${list.map((cm) => { const u = api.users.byId(cm.user_id); return `<div class="comment"><span class="avatar" aria-hidden="true">${esc(initials(u?.name))}</span><div><div class="w"><b>${nm(u)}</b>${u?.id === n.author_id ? '<span class="badge badge-new">Author</span>' : ''}<time>${esc(timeAgo(cm.created_at))}</time>${me && (me.id === cm.user_id || mine) ? `<button class="del" data-del="${cm.id}">Delete</button>` : ''}${features.sql && me?.id !== cm.user_id ? `<button class="del" data-report="comment" data-report-id="${esc(cm.id)}" data-report-label="${esc(u?.name || 'someone')}’s comment">Report</button>` : ''}</div><div class="b">${esc(cm.body)}</div></div></div>`; }).join('') || `<p class="small" style="color:var(--rd-muted);padding:12px 0">No comments yet. Be the first.</p>`}`;
+        ${list.map((cm) => { const u = api.users.byId(cm.user_id); return `<div class="comment"><span class="avatar${avFrame(u)}" aria-hidden="true">${esc(initials(u?.name))}</span><div><div class="w"><b>${nm(u)}</b>${u?.id === n.author_id ? '<span class="badge badge-new">Author</span>' : ''}<time>${esc(timeAgo(cm.created_at))}</time>${me && (me.id === cm.user_id || mine) ? `<button class="del" data-del="${cm.id}">Delete</button>` : ''}${features.sql && me?.id !== cm.user_id ? `<button class="del" data-report="comment" data-report-id="${esc(cm.id)}" data-report-label="${esc(u?.name || 'someone')}’s comment">Report</button>` : ''}</div><div class="b">${esc(cm.body)}</div></div></div>`; }).join('') || `<p class="small" style="color:var(--rd-muted);padding:12px 0">No comments yet. Be the first.</p>`}`;
       host.querySelector('form')?.addEventListener('submit', async (e) => { e.preventDefault(); const ta = e.target.querySelector('textarea'); if (!ta.value.trim()) return; const btn = e.submitter; if (btn) btn.disabled = true; try { await api.comments.add(c.id, me.id, ta.value); toast('Comment posted'); renderComments(c); } finally { if (btn) btn.disabled = false; } });
       host.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => { if (!(await askConfirm('This comment will be deleted for everyone.', { title: 'Delete comment?', ok: 'Delete', danger: true }))) return; await api.comments.remove(b.dataset.del); renderComments(c); }));
     }
@@ -1237,6 +1320,8 @@
     const onDocClick = (e) => { if (!settings.hidden && !settings.contains(e.target) && e.target !== sBtn && !sBtn.contains(e.target)) closeSettings(); };
     document.addEventListener('click', onDocClick);
     const seg = (id, key, apply) => $(id).addEventListener('click', (e) => { const b = e.target.closest('button[data-v]'); if (!b) return; prefs.set({ [key]: b.dataset.v }); $$('button', $(id)).forEach((x) => x.setAttribute('aria-pressed', x === b)); apply(b.dataset.v); });
+    // VIP reading themes: everyone sees them, only VIP members can pick them.
+    $('#segTheme').addEventListener('click', (e) => { if (e.target.closest('button[data-vip-theme]') && !vip.isVip()) { e.stopImmediatePropagation(); go('/vip?from=theme'); } }, true);
     seg('#segTheme', 'theme', (v) => { reader.dataset.theme = readerTheme(v); });
     seg('#segLh', 'lh', (v) => { reader.style.setProperty('--rd-lh', LH[v]); updateProgress(); });
     seg('#segFont', 'font', (v) => { reader.dataset.font = v; updateProgress(); });
@@ -1382,7 +1467,8 @@
       : fs === 'incoming' ? '<button class="btn btn-primary btn-sm" data-fr="accept">Accept friend request</button><button class="btn btn-ghost btn-sm" data-fr="remove">Decline</button>'
       : '<button class="btn btn-primary btn-sm" data-fr="request">Add friend</button>';
     const reportBtn = features.sql && !mine ? `<button type="button" class="report-link" data-report="user" data-report-id="${esc(u.id)}" data-report-label="@${esc(u.username)}">${ICON_FLAG}Report</button>` : '';
-    app.innerHTML = `<header class="profile-head"><span class="avatar lg" aria-hidden="true">${esc(initials(u.name))}</span><div><h1>${nm(u)}</h1><div class="h">@${esc(u.username)} · joined ${esc(fmtDate(u.created_at))}</div><p class="bio">${esc(u.bio) || (mine ? 'Add a short bio so readers know who you are.' : '')}</p></div><div class="row profile-actions">${actions}${reportBtn}</div></header>
+    const banner = vip.flairOf(u)?.banner_id;
+    app.innerHTML = `${banner ? `<div class="vip-banner bn-${esc(banner)}" aria-hidden="true"></div>` : ''}<header class="profile-head${banner ? ' has-banner' : ''}"><span class="avatar lg${avFrame(u)}" aria-hidden="true">${esc(initials(u.name))}</span><div><h1>${nm(u)}</h1><div class="h">@${esc(u.username)} · joined ${esc(fmtDate(u.created_at))}</div><p class="bio">${esc(u.bio) || (mine ? 'Add a short bio so readers know who you are.' : '')}</p></div><div class="row profile-actions">${actions}${reportBtn}</div></header>
       <div id="profileEdit"></div>
       <section class="section"><div class="section-head"><h2>Friends<span class="sub">${friends.length}</span></h2></div>${friends.length ? `<ul class="friend-chips">${friends.map((f) => `<li><a href="#/u/${esc(f.username)}"><span class="avatar" aria-hidden="true">${esc(initials(f.name))}</span>${esc(f.name)}</a></li>`).join('')}</ul>` : `<div class="empty"><h3>No friends yet</h3><p>${mine ? 'Open someone’s profile and choose Add friend.' : 'Send a friend request to be the first.'}</p></div>`}</section>
       <section class="section"><div class="section-head"><h2>Favorites<span class="sub">${favs.length}</span></h2></div><div class="grid">${favs.map(sCard).join('') || `<div class="empty" style="grid-column:1/-1"><h3>No favorites yet</h3><p>${mine ? 'Choose Favorite on a series page to keep it here.' : 'Nothing favorited yet.'}</p></div>`}</div></section>
@@ -1909,7 +1995,7 @@
     const one = (r, own = false) => {
       const u = api.users.byId(r.user_id); const author = api.users.byId(n.author_id);
       const body = r.body ? (r.spoiler && !own && !shown.has(r.id) ? `<div class="rv-spoiler"><span>This review has spoilers.</span><button type="button" class="btn btn-ghost btn-sm" data-show="${r.id}">Show it</button></div>` : `<p class="rv-body">${esc(r.body)}</p>`) : '';
-      return `<li class="rv" data-rid="${r.id}"><span class="avatar" aria-hidden="true">${esc(initials(u?.name))}</span><div>
+      return `<li class="rv" data-rid="${r.id}"><span class="avatar${avFrame(u)}" aria-hidden="true">${esc(initials(u?.name))}</span><div>
         <div class="rv-head">${u ? `<a href="#/u/${esc(u.username)}"><b>${nm(u)}</b></a>` : '<b>Deleted user</b>'}${stars(r.rating, { small: true })}<span class="rv-n">${r.rating}/5</span><time>${esc(timeAgo(Number(r.created_at)))}${Number(r.updated_at) - Number(r.created_at) > 60000 ? ' · edited' : ''}</time></div>
         ${body}
         ${r.author_reply ? `<div class="rv-reply"><div class="rv-head"><b>${nm(author)}</b><span class="badge badge-new">Author</span><time>${esc(timeAgo(Number(r.author_reply_at)))}</time></div><p class="rv-body">${esc(r.author_reply)}</p></div>` : ''}
@@ -2939,6 +3025,9 @@
       <header class="studio-head"><div><h1>Settings</h1><p class="lead">Appearance, sign-in and security.</p></div></header>
       <section class="card"><h2>Appearance</h2>
         <div class="set-row"><div><div class="set-t" id="stThemeLbl">Theme</div><p class="hint">System matches your device’s light or dark setting. Saved in this browser.</p></div>${themeSeg('stThemeLbl')}</div></section>
+      ${vip.ready ? `<section class="card" id="vipLook" aria-labelledby="vlTitle"><h2 id="vlTitle">VIP look${vip.isVip() ? '' : ' <span class="vip-tag">VIP</span>'}</h2>
+        <p class="hint" style="margin-top:-6px">${vip.isVip() ? 'Shows on your profile, comments, reviews and gifts.' : 'Name colors, avatar frames and profile banners are part of VIP. Choose one to see how to join.'}</p>
+        <div id="vlBody"></div></section>` : ''}
       <section class="card"><h2>Content</h2>
         <div class="set-row"><div><div class="set-t" id="stMatLbl">Show Mature (17+) series</div><p class="hint">When off, Mature series are hidden from Home, Browse and the schedule, and opening one asks first. Saved in this browser.</p></div><label class="switch"><input type="checkbox" id="stMature" aria-labelledby="stMatLbl" ${contentPrefs.showMature() ? 'checked' : ''}><span></span></label></div></section>
       ${features.sql ? `<section class="card" id="notifCard"><h2>Notifications</h2><p class="hint" style="margin-top:-6px">About your series. New chapters from series you follow always show up.</p>
@@ -2961,6 +3050,7 @@
         <div class="set-row"><div><div class="set-t">Sign out everywhere</div><p class="hint">Ends your session on every device, this one included. Use it if you signed in on a computer that isn’t yours.</p></div><button class="btn btn-ghost btn-sm" id="signOutAll">Sign out everywhere</button></div></section>
     </div>`;
 
+    if (vip.ready) paintVipLook(me, $('#vlBody'));
     $('#stMature').addEventListener('change', (e) => { contentPrefs.setShowMature(e.target.checked); toast(e.target.checked ? 'Mature series will show' : 'Mature series are hidden'); });
     $('#notifCard')?.addEventListener('change', async (e) => {
       const k = e.target.dataset.np; if (!k) return;
@@ -3049,12 +3139,17 @@
     crown: '<path d="M10 22l12 11 10-17 10 17 12-11-5 30H15z" fill="#F5C542"/><rect x="15" y="44" width="34" height="8" fill="#E0A800"/><circle cx="24" cy="48" r="2.5" fill="#CC1531"/><circle cx="32" cy="48" r="2.5" fill="#3445E6"/><circle cx="40" cy="48" r="2.5" fill="#CC1531"/><circle cx="10" cy="21" r="3.5" fill="#F5C542"/><circle cx="32" cy="14" r="3.5" fill="#F5C542"/><circle cx="54" cy="21" r="3.5" fill="#F5C542"/>',
     aurora: '<rect x="5" y="5" width="54" height="54" rx="14" fill="#1E2050"/><path d="M10 28c8-10 16 6 24-4s14-6 20 2" stroke="#34D399" stroke-width="5"/><path d="M10 38c8-10 16 6 24-4s14-6 20 2" stroke="#A78BFA" stroke-width="4"/><path d="M7 54l13-11 9 7 11-12 17 16" fill="#0F1033" stroke="none"/><circle cx="18" cy="15" r="1.5" fill="#fff" stroke="none"/><circle cx="44" cy="12" r="1.5" fill="#fff" stroke="none"/><circle cx="50" cy="20" r="1" fill="#fff" stroke="none"/>',
     dragon: '<path class="gfx-wing" d="M30 32L36 8L46 28Z" fill="#F5C542"/><path d="M6 38L24 28L34 34L58 14L52 36L40 40L30 54L24 42Z" fill="#CC1531"/><path d="M24 28L34 34L24 42Z" fill="#9E0F25"/><path d="M34 34L58 14L40 40Z" fill="#E8566B"/><circle cx="13" cy="36" r="1.8" fill="#22232A" stroke="none"/>',
+    vip_bookmark: '<path d="M20 5h24v52l-12-9-12 9z" fill="#E6B94A"/><path d="M25 10h14v37l-7-5-7 5z" stroke="#FFF2C4" stroke-width="2"/><circle cx="32" cy="22" r="5" fill="#5B3FA3"/><path d="M32 57v4" stroke="#7C5CD6" stroke-width="3"/>',
+    vip_seal: '<circle cx="32" cy="32" r="24" fill="#5B3FA3" stroke="#4A3290" stroke-width="6" stroke-dasharray="5 4"/><circle cx="32" cy="32" r="16" fill="#6B4CC0" stroke="#4A3290"/><path d="M22 39h20l-2-13-5 5-3-9-3 9-5-5z" fill="#E6B94A"/>',
+    vip_quill: '<path d="M54 5C40 8 27 19 21 35l-3 13 9-10C39 33 49 21 54 5z" fill="#E6B94A"/><path d="M54 5C43 17 31 30 19 46" stroke="#A67C1F" stroke-width="1.5"/><path d="M18 48l-4 8"/><path d="M6 59c8-5 14 2 22-2s12 1 20-2" stroke="#7C5CD6" stroke-width="3"/>',
+    vip_edition: '<rect x="15" y="5" width="38" height="54" rx="3" fill="#4A2F8F"/><rect x="10" y="5" width="9" height="54" rx="2" fill="#3A2370"/><path d="M53 5v10l-10-10zM53 59V49l-10 10z" fill="#E6B94A" stroke="none"/><rect x="24" y="17" width="22" height="14" rx="1" stroke="#E6B94A" stroke-width="2"/><path d="M28 22h14M30 26h10" stroke="#E6B94A" stroke-width="2"/><circle cx="35" cy="46" r="3" fill="#E6B94A" stroke="none"/>',
+    vip_library: '<path d="M8 60V27a24 20 0 0 1 48 0v33z" fill="#2A1F4D" stroke="#E6B94A"/><path d="M14 35h36M14 47h36M14 59h36" stroke="#E6B94A" stroke-width="2"/><path d="M18 35v-7M22 35v-8M26 35v-6M32 35v-8M36 35v-7M42 35v-8M46 35v-6M18 47v-8M23 47v-7M29 47v-8M34 47v-6M39 47v-8M45 47v-7M18 59v-7M24 59v-8M30 59v-6M36 59v-8M42 59v-7M46 59v-6" stroke="#C9A2FF" stroke-width="3"/><path d="M32 2l2 4 4 .5-3 3 .8 4.5-3.8-2-3.8 2 .8-4.5-3-3 4-.5z" fill="#F3D27E" stroke="none"/>',
     phoenix: '<path d="M32 30C22 14 10 16 5 9c2 13 10 21 23 25z" fill="#F97316"/><path d="M32 30C42 14 54 16 59 9c-2 13-10 21-23 25z" fill="#F97316"/><path d="M30 30C24 22 17 21 13 18c3 7 8 11 15 14zM34 30C40 22 47 21 51 18c-3 7-8 11-15 14z" fill="#F5C542" stroke="none"/><path d="M32 42c-5 7-2 13 0 16 2-3 5-9 0-16z" fill="#F97316"/><path d="M32 20c5 6 6 15 0 24-6-9-5-18 0-24z" fill="#CC1531"/><circle cx="32" cy="17" r="4.5" fill="#CC1531"/><path d="M32 12l-2-5M35 13l2-5" stroke="#F5C542"/>',
   };
   const giftSvg = (id, size = 64) => `<svg class="gift-svg" width="${size}" height="${size}" viewBox="0 0 64 64" fill="none" stroke="#22232A" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${GIFT_ART[id] || GIFT_ART.ribbon}</svg>`;
   const giftCountText = (count, none = '0 gifts') => (count ? `${compact(count)} ${pl(count, 'gift')}` : none);
   /** Author avatar, with a small crown for 48 hours after someone sends an Author's Crown. */
-  const crownedAvatar = (u) => `<span class="av-wrap">${gifting.crowned.has(u?.id) ? `<span class="av-crown" title="Crowned by a reader">${giftSvg('crown', 26)}</span>` : ''}<span class="avatar lg" aria-hidden="true">${esc(initials(u?.name))}</span></span>`;
+  const crownedAvatar = (u) => `<span class="av-wrap">${gifting.crowned.has(u?.id) ? `<span class="av-crown" title="Crowned by a reader">${giftSvg('crown', 26)}</span>` : ''}<span class="avatar lg${avFrame(u)}" aria-hidden="true">${esc(initials(u?.name))}</span></span>`;
 
   /** Supporter Wall on the series page. Anonymous gifters never show a name. */
   async function paintSupporters(n, host, mine) {
@@ -3107,7 +3202,7 @@
         </div>
         ${chapter ? `<div class="gs-seg" role="group" aria-label="What the gift is for"><button type="button" data-target="chapter" aria-pressed="${st.target === 'chapter'}">This chapter</button><button type="button" data-target="series" aria-pressed="${st.target === 'series'}">Whole series</button></div>` : ''}
         <div class="gs-tabs" role="group" aria-label="Gift tiers">${GIFT_TIERS.map(({ t, name }) => { const l = gifting.tier(t); return `<button type="button" data-tier="${t}" aria-pressed="${st.tier === t}"><b>${name}</b><span>${l.length ? `${l[0].cost.toLocaleString()}–${l[l.length - 1].cost.toLocaleString()}` : ''}</span></button>`; }).join('')}</div>
-        <div class="gs-grid" role="radiogroup" aria-label="Gifts">${gifting.tier(st.tier).map((x) => `<button type="button" role="radio" aria-checked="${x.id === st.pick}" class="gs-gift" data-pick="${x.id}"><span class="gs-art tile-t${x.tier}">${giftSvg(x.id, 56)}</span><span class="gs-name">${esc(x.name)}</span><span class="gs-cost">${x.cost.toLocaleString()} Ink</span></button>`).join('')}</div>
+        <div class="gs-grid" role="radiogroup" aria-label="Gifts">${gifting.tier(st.tier).map((x) => `<button type="button" role="radio" aria-checked="${x.id === st.pick}" class="gs-gift${x.vip_only ? ' gs-vip' : ''}" data-pick="${x.id}"><span class="gs-art tile-t${x.tier}${x.vip_only ? ' tile-vip' : ''}">${giftSvg(x.id, 56)}</span><span class="gs-name">${esc(x.name)}${x.vip_only ? '<span class="vip-tag sm">VIP</span>' : ''}</span><span class="gs-cost">${x.cost.toLocaleString()} Ink</span></button>`).join('')}</div>
         ${g?.allows_note ? `<div class="field gs-note"><label for="gsNote">Add a note <span class="muted">(optional)</span></label><input class="input" id="gsNote" maxlength="120" value="${esc(st.note)}" placeholder="Say something to the writer" autocomplete="off"></div>` : ''}
         <div class="gs-opts">
           <label class="gs-check"><input type="checkbox" id="gsAnon" ${st.anon ? 'checked' : ''}> Send anonymously</label>
@@ -3116,7 +3211,7 @@
         <p class="gs-fine">${st.anon ? 'You’ll show as Anonymous on the Supporter Wall.' : 'Your name will show on the Supporter Wall.'} Gifts support Stories From Beyond.</p>
         <div class="gs-actions">
           <button class="btn btn-ghost" value="cancel" formnovalidate>Cancel</button>
-          ${enough ? `<button class="btn btn-primary" type="button" id="gsSend" ${st.busy ? 'disabled' : ''}>Send ${esc(g.name)} · ${g.cost.toLocaleString()} Ink</button>` : `<a class="btn btn-primary" href="#/ink" id="gsGet">Not enough Ink · Get more</a>`}
+          ${g?.vip_only && !vip.isVip() ? `<a class="btn btn-primary" href="#/vip?from=gift" id="gsVip">${ICON_VIP}VIP gift · Become a VIP</a>` : enough ? `<button class="btn btn-primary" type="button" id="gsSend" ${st.busy ? 'disabled' : ''}>Send ${esc(g.name)} · ${g.cost.toLocaleString()} Ink</button>` : `<a class="btn btn-primary" href="#/ink" id="gsGet">Not enough Ink · Get more</a>`}
         </div>
       </form>`;
     };
@@ -3124,6 +3219,7 @@
 
     async function send() {
       const g = gifting.byId(st.pick); if (!g || st.busy) return;
+      if (g.vip_only && !vip.isVip()) { d.close(); go('/vip?from=gift'); return; } // the server checks this too
       sfx.prime(); // must happen during the click, before any waiting, or browsers block the sound
       st.busy = true; const btn = d.querySelector('#gsSend'); if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
       try {
@@ -3143,7 +3239,7 @@
       if (tier) { st.tier = +tier.dataset.tier; st.pick = gifting.tier(st.tier)[0]?.id || st.pick; repaint(`[data-tier="${st.tier}"]`); return; }
       if (pick) { st.pick = pick.dataset.pick; repaint(`[data-pick="${st.pick}"]`); return; }
       if (e.target.closest('#gsSend')) { send(); return; }
-      if (e.target.closest('a[href="#/ink"]')) d.close();
+      if (e.target.closest('a[href="#/ink"], a[href^="#/vip"]')) d.close();
     });
     d.addEventListener('change', (e) => {
       if (e.target.id === 'gsAnon') { st.anon = e.target.checked; repaint('#gsAnon'); }
@@ -3158,7 +3254,8 @@
 
   /* Gift animations. The sender sees them; nothing ever stays over the text.
      With "reduce motion" switched on, the icon just shows for a moment instead. */
-  const GIFT_MS = { ribbon: 1100, ink: 1200, postit: 1300, tea: 2200, candle: 2600, cat: 2600, typewriter: 3200, star: 2600, crown: 3000, aurora: 4200, dragon: 4600, phoenix: 5000 };
+  const GIFT_MS = { ribbon: 1100, ink: 1200, postit: 1300, tea: 2200, candle: 2600, cat: 2600, typewriter: 3200, star: 2600, crown: 3000, aurora: 4200, dragon: 4600, phoenix: 5000,
+    vip_bookmark: 1800, vip_seal: 2400, vip_quill: 3000, vip_edition: 4200, vip_library: 5000 };
   const gfx = {
     reduced: () => !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
     bits: (cls, n, style) => Array.from({ length: n }, (_, i) => `<i class="${cls}" style="${style(i, n)}"></i>`).join(''),
@@ -3175,6 +3272,11 @@
         case 'crown': return gfx.bits('gfx-burst', 12, (i, n) => `--a:${Math.round((360 / n) * i)}deg;--d:1.15s`);
         case 'aurora': return '<i class="gfx-band b1"></i><i class="gfx-band b2"></i><i class="gfx-band b3"></i>' + gfx.bits('gfx-twinkle', 14, () => `left:${r(4, 96)}vw;top:${r(4, 40)}vh;--d:${r(0, 2)}s`);
         case 'dragon': return gfx.bits('gfx-conf', 34, () => `left:${r(10, 95)}vw;--d:${r(0.8, 2.6)}s;--c:${colors[Math.floor(Math.random() * colors.length)]};--r:${r(-200, 200)}deg`);
+        case 'vip_bookmark': return '<i class="gfx-vipglow"></i>' + gfx.bits('gfx-vipspark', 10, () => `left:${r(38, 62)}vw;top:${r(10, 34)}vh;--d:${r(0.6, 1.4)}s`);
+        case 'vip_seal': return '<i class="gfx-vipring"></i><i class="gfx-vipring r2"></i>' + gfx.bits('gfx-burst gfx-burst-vip', 14, (i, n) => `--a:${Math.round((360 / n) * i)}deg;--d:.75s`);
+        case 'vip_quill': return '<svg class="gfx-flourish" viewBox="0 0 900 200" preserveAspectRatio="none"><path d="M20 140c80-80 140 40 220-20s120-60 200 0 140 40 220-30 140 10 220 20"/></svg>' + gfx.bits('gfx-vipspark', 12, (i, n) => `left:${(8 + (84 * i) / n).toFixed(1)}vw;top:${r(26, 40)}vh;--d:${(0.2 + (1.6 * i) / n).toFixed(2)}s`);
+        case 'vip_edition': return '<i class="gfx-vipglow big"></i>' + gfx.bits('gfx-page', 8, () => `left:${r(30, 70)}vw;--d:${r(1.2, 2.2)}s;--x:${r(-120, 120)}px;--r:${r(-160, 160)}deg`);
+        case 'vip_library': return '<i class="gfx-shelf l"></i><i class="gfx-shelf r"></i>' + gfx.bits('gfx-twinkle gfx-twinkle-gold', 18, () => `left:${r(20, 80)}vw;top:${r(6, 60)}vh;--d:${r(1, 2.6)}s`);
         case 'phoenix': return gfx.bits('gfx-ember', 30, () => `left:${r(30, 70)}vw;--d:${r(0, 1.4)}s;--x:${r(-60, 60)}px`) + gfx.bits('gfx-feather', 18, () => `left:${r(15, 85)}vw;--d:${r(3.4, 4.2)}s;--x:${r(-80, 80)}px;--r:${r(-90, 90)}deg`);
         default: return '';
       }
@@ -3252,8 +3354,124 @@
     crown: (t) => { sfx.tone(523, t + 0.5, 0.35, { type: 'sawtooth', vol: 0.05 }); sfx.tone(784, t + 0.85, 0.6, { type: 'sawtooth', vol: 0.05 }); sfx.tone(3136, t + 1.5, 0.5, { vol: 0.05 }); },
     aurora: (t) => [220, 277, 330, 440].forEach((f) => sfx.tone(f, t, 3.8, { vol: 0.035, attack: 1.2 })),
     dragon: (t) => { for (let i = 0; i < 4; i++) sfx.noise(t + i * 0.12, 0.08, { freq: 2500, vol: 0.06 }); for (let i = 0; i < 5; i++) sfx.noise(t + 0.8 + i * 0.5, 0.25, { freq: 400, vol: 0.1, type: 'lowpass' }); sfx.tone(110, t + 2.3, 0.7, { type: 'sawtooth', to: 80, vol: 0.06 }); },
+    vip_bookmark: (t) => { sfx.noise(t, 0.35, { freq: 2600, to: 1400, vol: 0.07 }); sfx.tone(1318, t + 0.5, 0.5, { vol: 0.08 }); sfx.tone(1760, t + 0.62, 0.8, { vol: 0.06 }); },
+    vip_seal: (t) => { sfx.tone(150, t + 0.35, 0.3, { to: 60, vol: 0.25 }); sfx.noise(t + 0.35, 0.12, { freq: 500, vol: 0.18, type: 'lowpass' }); sfx.noise(t + 0.5, 0.8, { freq: 5000, vol: 0.03, type: 'highpass' }); sfx.tone(523, t + 0.65, 0.6, { type: 'triangle', vol: 0.06 }); sfx.tone(784, t + 0.75, 0.7, { type: 'triangle', vol: 0.05 }); },
+    vip_quill: (t) => { for (let i = 0; i < 11; i++) sfx.noise(t + 0.1 + i * 0.14, 0.07, { freq: 3800 + (i % 3) * 500, vol: 0.09, q: 2 }); [784, 988, 1175, 1568].forEach((f, i) => sfx.tone(f, t + 1.75 + i * 0.08, 0.6, { vol: 0.06 })); },
+    vip_edition: (t) => { sfx.tone(80, t + 0.4, 0.4, { to: 50, vol: 0.25 }); sfx.noise(t + 0.9, 0.5, { freq: 1800, vol: 0.06 }); [262, 330, 392, 523].forEach((f) => sfx.tone(f, t + 1.1, 2.2, { type: 'triangle', vol: 0.035, attack: 0.4 })); },
+    vip_library: (t) => { [262, 330, 392, 523, 659, 784].forEach((f, i) => sfx.tone(f, t + i * 0.12, 0.5, { type: 'triangle', vol: 0.06 })); [262, 392, 523, 659].forEach((f) => sfx.tone(f, t + 0.8, 3, { vol: 0.03, attack: 0.8 })); [2093, 2637, 3136].forEach((f, i) => sfx.tone(f, t + 1.6 + i * 0.1, 0.9, { vol: 0.04 })); },
     phoenix: (t) => { sfx.noise(t, 1.7, { freq: 300, to: 2500, vol: 0.09, type: 'lowpass' }); sfx.tone(1200, t + 1.7, 0.5, { to: 1900, vol: 0.07, type: 'triangle' }); [1568, 2093, 2637, 3136, 4186].forEach((f, i) => sfx.tone(f, t + 2.4 + i * 0.09, 0.5, { vol: 0.04 })); },
   };
+
+  /* 6o. VIP look (Settings) ------------------------------------------------------
+     Everyone sees the options; choosing one without VIP opens the VIP page. The server checks again on save. */
+  function paintVipLook(me, host) {
+    if (!host) return;
+    const f = vip.flairOf(me) || {};
+    const look = { name_color: f.name_color || null, frame_id: f.frame_id || 'none', banner_id: f.banner_id || 'none' };
+    const opt = (key, v, label, extra = '', locked = false) => `<button type="button" class="vl-opt" data-vl="${key}" data-v="${v}" aria-pressed="${(look[key] || '') === v || (!look[key] && v === '')}" ${locked ? 'aria-disabled="true" title="Unlocks at a higher loyalty level"' : ''}>${extra}${esc(label)}${locked ? '<svg class="vl-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" role="img" aria-label="Locked"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>' : ''}</button>`;
+    const paint = () => {
+      host.innerHTML = `
+        <div class="vl-grp"><div class="set-t" id="vlColor">Name color</div><div class="vl-opts" role="group" aria-labelledby="vlColor">${opt('name_color', '', 'Default')}${VIP_NAME_COLORS.map(([v, l]) => opt('name_color', v, l, `<span class="vl-dot nc-bg-${v}"></span>`)).join('')}</div><p class="hint">Red is kept for the official account and moderators.</p></div>
+        <div class="vl-grp"><div class="set-t" id="vlFrame">Avatar frame</div><div class="vl-opts" role="group" aria-labelledby="vlFrame">${VIP_FRAMES.map(([v, l]) => opt('frame_id', v, l, `<span class="avatar vl-av${v === 'none' ? '' : ' fr-' + v}" aria-hidden="true">${esc(initials(me.name))}</span>`, vip.isVip() && !vip.canUseFrame(v))).join('')}</div><p class="hint">Frames unlock as your VIP loyalty level grows. Only you can see your level.</p></div>
+        <div class="vl-grp"><div class="set-t" id="vlBanner">Profile banner</div><div class="vl-opts" role="group" aria-labelledby="vlBanner">${VIP_BANNERS.map(([v, l]) => opt('banner_id', v, l, `<span class="vl-bn${v === 'none' ? '' : ' bn-' + v}" aria-hidden="true"></span>`)).join('')}</div></div>
+        <div class="vl-grp"><div class="set-t">Reading themes</div><p class="hint">Midnight and Forest are in the text settings (Aa) when you read a chapter.</p></div>
+        <div class="vl-preview" aria-label="Preview"><span class="avatar${look.frame_id !== 'none' ? ' fr-' + esc(look.frame_id) : ''}" aria-hidden="true">${esc(initials(me.name))}</span><b>${look.name_color ? `<span class="nc nc-${esc(look.name_color)}">${esc(me.name)}</span>` : esc(me.name)}${me.official ? OFFICIAL_BADGE : '<span class="vip-tag">VIP</span>'}</b></div>
+        <button type="button" class="btn btn-primary btn-sm" id="vlSave">Save look</button>`;
+    };
+    paint();
+    host.addEventListener('click', async (e) => {
+      const b = e.target.closest('[data-vl]');
+      if (b) {
+        if (!vip.isVip()) { go('/vip?from=look'); return; }
+        if (b.getAttribute('aria-disabled') === 'true') { toast('That frame unlocks at a higher loyalty level.'); return; }
+        look[b.dataset.vl] = b.dataset.v || null; paint(); host.querySelector(`[data-vl="${b.dataset.vl}"][data-v="${b.dataset.v}"]`)?.focus(); return;
+      }
+      const save = e.target.closest('#vlSave'); if (!save) return;
+      if (!vip.isVip()) { go('/vip?from=look'); return; }
+      save.disabled = true; save.textContent = 'Saving…';
+      try { await vip.saveLook(look); toast('Look saved'); renderShell(); } catch (err) { toast(err.message); }
+      save.disabled = false; save.textContent = 'Save look';
+    });
+  }
+
+  /* 6p. VIP page -------------------------------------------------------------- */
+  const VIP_FROM = {
+    gift: 'That gift is for VIP members.',
+    look: 'Name colors, avatar frames and banners are part of VIP.',
+    theme: 'That reading theme is part of VIP.',
+  };
+  route('/vip', async ({ app, query, stale }) => {
+    setTitle('VIP');
+    const status = new URLSearchParams(location.search).get('vip'); // set by Stripe's return link
+    if (status) history.replaceState(null, '', location.pathname + location.hash);
+    if (!vip.ready) { app.innerHTML = '<div class="page"><h1>VIP is coming soon</h1><p class="muted">VIP memberships aren’t open yet. Nothing can be bought right now, and you haven’t been charged for anything.</p><a class="btn btn-ghost btn-sm" href="#/browse">Browse series</a></div>'; return; }
+    const me = auth.current();
+    const paint = () => {
+      const s = vip.me || {}; const official = vip.isOfficial(); const member = vip.isVip() && !official;
+      const renew = s.current_period_end ? new Date(s.current_period_end).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }) : '';
+      const graceDays = s.in_grace && s.grace_ends_at ? Math.max(0, Math.ceil((new Date(s.grace_ends_at) - Date.now()) / DAY)) : 0;
+      const vipGifts = gifting.ready ? gifting.catalog.filter((g) => g.vip_only) : [];
+      const card = official
+        ? `<div class="vip-price"><b>Official account</b><p>You have full VIP access. Your profile shows the Official badge instead of VIP.</p></div>`
+        : member
+          ? `<div class="vip-price"><b>You’re VIP</b><p>${renew ? (s.cancel_at_period_end ? `Your VIP ends on ${esc(renew)}.` : `Renews on ${esc(renew)}.`) : 'Thanks for supporting Stories From Beyond.'}</p><button type="button" class="btn btn-ghost btn-block" id="vipManage">Manage subscription</button><a class="vip-sub-link" href="#/settings">Change your VIP look</a></div>`
+          : `<div class="vip-price"><b>${VIP_PRICE}<span>/ month</span></b><p>Cancel anytime.</p><button type="button" class="btn btn-primary btn-block" id="vipJoin">${me ? (s.in_grace ? 'Rejoin VIP' : 'Become a VIP') : 'Log in to join'}</button></div>`;
+      host.innerHTML = `
+        ${status === 'paid' ? `<div class="pub-state live" id="vipStatus" role="status">${vip.isVip() ? 'Welcome to VIP! Your 800 Ink is on its way.' : 'Payment received. Turning on your VIP…'}</div>` : status === 'canceled' ? '<div class="pub-state" role="status">Checkout canceled. You weren’t charged.</div>' : ''}
+        ${query.from && VIP_FROM[query.from] && !vip.isVip() ? `<div class="pub-state" role="status">${esc(VIP_FROM[query.from])}</div>` : ''}
+        <header class="vip-hero">
+          <div class="vip-hero-t"><span class="vip-kicker">${ICON_VIP}VIP membership</span><h1>Read more. Gift more. Stand out.</h1><p class="lead">A monthly Ink drop, gifts only VIP members can send, and a profile that’s all yours.</p></div>
+          ${card}
+        </header>
+        ${s.in_grace && !vip.isVip() ? `<div class="vip-grace" role="status"><b>Your VIP ended. Your level is safe for ${graceDays} more ${graceDays === 1 ? 'day' : 'days'}.</b><span>Rejoin before then to keep your loyalty level and your look. After that, your level resets.</span></div>` : ''}
+        <ul class="vip-perks">
+          <li><span class="vp-ico vp-ink">${ICON_DROP}</span><b>800 Ink every month</b><span>Added each time your membership renews. Ink never expires.</span></li>
+          <li><span class="vp-ico">${ICON_VIP}</span><b>VIP gifts</b><span>Five gold-and-purple gifts with their own animations and sounds, one in every tier.</span></li>
+          <li><span class="vp-ico vp-plus">+10%</span><b>Bonus Ink on big packs</b><span>An extra 10% on the ${money(1999)} and ${money(4999)} packs, on top of their normal bonus.</span></li>
+          <li><span class="vp-ico"><span class="avatar fr-gold" aria-hidden="true">${esc(initials(me?.name || 'You'))}</span></span><b>Your look</b><span>Name color, avatar frame, profile banner and two VIP reading themes.</span></li>
+          <li><span class="vp-ico">★</span><b>Loyalty levels</b><span>Your level grows the longer you stay and unlocks new frames. Only you can see it.</span></li>
+        </ul>
+        ${vipGifts.length ? `<section class="vip-gifts"><div class="section-head"><h2>VIP gifts</h2><span class="muted small">Tap one to preview it</span></div>
+          <div class="vip-gift-row">${vipGifts.map((g) => `<button type="button" class="vg" data-preview="${esc(g.id)}"><span class="gs-art tile-vip">${giftSvg(g.id, 56)}</span><b>${esc(g.name)}</b><span>${g.cost.toLocaleString()} Ink</span></button>`).join('')}</div></section>` : ''}
+        ${member || (s.in_grace && !vip.isVip()) ? `<section class="vip-levels"><div class="section-head"><h2>Your loyalty level</h2><span class="muted small">Only you can see this</span></div>
+          <ol>${VIP_LEVELS.map(([id, label, months, when]) => `<li class="${(s.loyalty_months || 0) >= months ? 'reached' : ''} ${s.level === id ? 'current' : ''}"><span class="avatar fr-${id}" aria-hidden="true">${months}</span><b>${label}</b><span>${when} · ${label} frame</span></li>`).join('')}</ol></section>` : ''}
+        <section class="card ink-rules"><h2>Good to know</h2><ul>
+          <li>Your 800 Ink arrives once per paid month. Ink never expires.</li>
+          <li>If you cancel, you keep VIP until the end of the month you paid for. After that you have 2 weeks to rejoin and keep your level.</li>
+          <li>Your look stays saved and comes back when you rejoin.</li>
+          <li>VIP never boosts reviews or rankings. Every reader counts the same.</li>
+          <li>Nobody else can see how long you’ve been a member.</li>
+          <li>Payments are handled by Stripe. Stories From Beyond never sees your card details.</li>
+        </ul></section>`;
+    };
+    app.innerHTML = '<div class="vip-page" id="vipPage"></div>'; const host = $('#vipPage');
+    paint();
+
+    host.addEventListener('click', async (e) => {
+      const pv = e.target.closest('[data-preview]');
+      if (pv) { sfx.prime(); gfx.play(pv.dataset.preview); sfx.play(pv.dataset.preview); return; }
+      const join = e.target.closest('#vipJoin');
+      if (join) {
+        if (!requireAuth('/vip')) return;
+        join.disabled = true; join.textContent = 'Opening checkout…';
+        try { await vip.checkout(); } catch (err) { toast(err.message); join.disabled = false; join.textContent = 'Become a VIP'; }
+        return;
+      }
+      const manage = e.target.closest('#vipManage');
+      if (manage) { manage.disabled = true; try { await vip.portal(); } catch (err) { toast(err.message); manage.disabled = false; } }
+    });
+
+    if (status === 'paid' && !vip.isVip()) {
+      let stopped = false; cleanup = () => { stopped = true; };
+      for (let i = 0; i < 10 && !stopped; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        if (stopped || stale()) return;
+        await vip.load().catch(noop);
+        if (vip.isVip()) { await gifting.refreshWallet().catch(noop); if (stopped || stale()) return; paint(); $('#vipStatus').textContent = 'Welcome to VIP! Your 800 Ink is on its way.'; renderShell(); return; }
+      }
+      if (!stopped && $('#vipStatus')) $('#vipStatus').textContent = 'Your payment went through. VIP can take a minute to turn on. Refresh this page shortly.';
+    }
+  });
 
   /* 6n. Ink page --------------------------------------------------------------- */
   route('/ink', async ({ app }) => {
@@ -3268,16 +3486,22 @@
       <header class="studio-head"><div><h1>Ink</h1><p class="lead">Ink is how you send gifts to stories on Stories From Beyond. Gifts support the site.</p></div>
         <div class="ink-balance"><span>Your balance</span><b id="inkBal">${ICON_DROP}${gifting.ink.toLocaleString()}</b></div></header>
       ${status === 'paid' ? '<div class="pub-state live" id="inkStatus" role="status">Payment received. Adding your Ink…</div>' : status === 'canceled' ? '<div class="pub-state" role="status">Checkout canceled. You weren’t charged.</div>' : ''}
-      <ul class="ink-packs">${gifting.packs.map((p) => `<li>
+      ${vip.isVip() ? `<div class="vip-note" role="status">${ICON_VIP}<span><b>VIP bonus active.</b> You get an extra 10% Ink on the ${gifting.packs.filter((p) => p.price_cents >= VIP_PACK_MIN_CENTS).map((p) => money(p.price_cents)).join(' and ')} ${gifting.packs.filter((p) => p.price_cents >= VIP_PACK_MIN_CENTS).length === 1 ? 'pack' : 'packs'}.</span></div>` : ''}
+      <ul class="ink-packs">${gifting.packs.map((p) => {
+        const base = Math.round(p.price_cents / 100) * 100; const bonus = vip.packBonus(p); const total = p.ink + bonus;
+        const was = bonus ? p.ink : p.ink > base ? base : null;
+        return `<li class="${bonus ? 'vip-pack' : ''}">
         <span class="ink-pack-art">${giftSvg('ink', 48)}</span>
-        <span class="ink-amt">${p.ink.toLocaleString()} Ink</span>
-        <span class="ink-label">${p.label ? `<span class="badge badge-up">${esc(p.label)}</span>` : ''}</span>
-        <button class="btn btn-primary btn-block" data-pack="${esc(p.id)}">${money(p.price_cents)}</button></li>`).join('')}</ul>
+        <span class="ink-amt">${was ? `<s class="ink-was">${was.toLocaleString()}</s>` : ''}${total.toLocaleString()} Ink</span>
+        <span class="ink-label">${p.label ? `<span class="badge badge-up">${esc(p.label)}</span>` : ''}${bonus ? '<span class="badge badge-vip">+10% VIP</span>' : vip.ready && !vip.isVip() && p.price_cents >= VIP_PACK_MIN_CENTS ? '<a class="ink-vip-hint" href="#/vip">+10% more with VIP</a>' : ''}</span>
+        <button class="btn btn-primary btn-block" data-pack="${esc(p.id)}">${money(p.price_cents)}</button></li>`;
+      }).join('')}</ul>
       <section class="card ink-rules"><h2>Good to know</h2><ul>
         <li>Ink can only be spent on gifts. It has no cash value and can’t be cashed out or transferred.</li>
         <li>An Ink pack can be refunded within 14 days if none of it has been spent. Email <a href="mailto:storiesfrombeyondofficial@gmail.com">storiesfrombeyondofficial@gmail.com</a>.</li>
         <li>Spent Ink can’t be refunded. Unspent Ink is removed if you delete your account.</li>
         <li>You can buy up to $100 of Ink in 24 hours.</li>
+        ${vip.ready ? '<li>VIP bonus Ink is added on its own, a moment after your pack’s Ink arrives.</li>' : ''}
         <li>Payments are handled by Stripe. Stories From Beyond never sees your card details.</li>
       </ul></section></div>`;
 
