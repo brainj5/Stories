@@ -1570,3 +1570,109 @@ h1 .vip-tag { font-size: 12px; vertical-align: 0.3em; }
 .gfx-shelf.r { right: 0; border-right: 0; animation-delay: .15s; }
 @keyframes gfx-shelf { 0% { transform: translateY(110%); } 25% { transform: translateY(0); } 85% { transform: translateY(0); opacity: 1; } 100% { transform: translateY(0); opacity: 0; } }
 .gfx-twinkle-gold { width: 5px; height: 5px; background: #f3d27e; box-shadow: 0 0 8px 2px rgba(230,185,74,.6); }
+
+/* ==========================================================================
+   The Guide (was "Story bible"): a list page, and each entry on its own full page.
+   ========================================================================== */
+.guide .bible-head { margin-bottom: 16px; }
+.guide.is-entry .bible-head h1 { font-size: var(--t-xl); }
+.guide-tabs { display: flex; gap: 4px; overflow-x: auto; padding-bottom: 10px; margin-bottom: 18px; border-bottom: 1.5px solid var(--line); scrollbar-width: thin; }
+.guide-tabs button { flex: none; display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 14px; border-radius: 999px; border: 0; background: transparent; color: var(--graphite-2); font-weight: 600; font-size: var(--t-sm); white-space: nowrap; }
+.guide-tabs button:hover { background: var(--surface); color: var(--graphite); }
+.guide-tabs button[aria-pressed="true"] { background: var(--ultra-soft); color: var(--ultra); }
+.guide-tabs .c { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--graphite-3); }
+.guide-tabs button[aria-pressed="true"] .c { color: inherit; opacity: .8; }
+.guide-tabs .b-morekinds { flex-direction: row; width: auto; align-items: center; padding: 0 14px; color: var(--graphite-3); }
+
+.guide-search { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 14px; }
+.guide-search .input { flex: 1 1 320px; margin: 0; }
+.guide-hint { flex: 1 1 260px; margin: 0; font-size: var(--t-xs); line-height: 1.5; color: var(--graphite-3); }
+.guide-hint b { color: var(--graphite-2); }
+
+/* List rows */
+.guide .bible-grid.is-rows { display: flex; flex-direction: column; gap: 0; border: 1.5px solid var(--line); border-radius: 14px; overflow: hidden; }
+.guide .bible-grid.is-rows > .b-empty { border: 0; }
+.guide .g-row { width: 100%; min-height: 72px; border: 0; border-bottom: 1.5px solid var(--line); border-radius: 0; padding: 14px 18px; gap: 14px; background: var(--white); }
+.guide .g-row:last-child { border-bottom: 0; }
+.guide .g-row:hover { background: var(--surface); }
+.guide .g-row .b-card-t { flex: 1; }
+.guide .g-row .b-card-t b { font-size: var(--t-md); }
+.g-ch { flex: none; font-size: var(--t-xs); color: var(--graphite-3); }
+.g-vis { flex: none; padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; background: var(--surface-2); color: var(--graphite-2); }
+.g-vis.on { background: #e3f5ec; color: #146c43; }
+.g-go { flex: none; font-size: 22px; color: var(--graphite-3); }
+@media (max-width: 560px) { .g-ch { display: none; } }
+.guide .b-track { margin-bottom: 10px; }
+
+/* Entry page */
+.guide-back { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; margin-bottom: 8px; font-size: var(--t-sm); font-weight: 600; color: var(--graphite-2); }
+.guide-back:hover { color: var(--graphite); }
+.b-av.xl { width: 72px; height: 72px; font-size: 24px; }
+.g-head { flex-wrap: wrap; gap: 18px; margin-bottom: 24px; }
+.g-head-t { flex: 1 1 240px; min-width: 0; }
+.g-head .b-name { font-size: var(--t-2xl); letter-spacing: -.02em; }
+.g-vis-toggle { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 16px; border-radius: 999px; border: 1.5px solid var(--line); color: var(--graphite-2); font-size: var(--t-sm); font-weight: 600; cursor: pointer; user-select: none; }
+.g-vis-toggle:hover { border-color: var(--graphite-3); }
+.g-vis-toggle:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
+.g-vis-toggle .g-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--graphite-3); }
+.g-vis-toggle.on { border-color: #1f9e6a; background: #e3f5ec; color: #146c43; }
+.g-vis-toggle.on .g-dot { background: #1f9e6a; }
+
+.g-cols { display: flex; flex-wrap: wrap; gap: 8px 28px; }
+.g-main { flex: 999 1 460px; min-width: 0; }
+.g-side { flex: 1 1 280px; min-width: 0; }
+.g-main #bNotes { min-height: 220px; font-size: var(--t-md); line-height: 1.6; resize: vertical; }
+.g-two { display: flex; flex-wrap: wrap; gap: 0 14px; }
+.g-two > .field { flex: 1 1 200px; }
+.g-reader { margin: 4px 0 24px; }
+
+.g-secs { margin-top: 8px; }
+.g-secs-h { margin: 0; font-size: var(--t-md); }
+.g-sec { border: 1.5px solid var(--line); border-bottom-width: 0; background: var(--white); }
+.g-sec:first-of-type { border-radius: 14px 14px 0 0; }
+.g-sec:last-of-type { border-bottom-width: 1.5px; border-radius: 0 0 14px 14px; }
+.g-sec:only-of-type { border-radius: 14px; }
+.g-sec > summary { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 0 18px; cursor: pointer; list-style: none; }
+.g-sec > summary::-webkit-details-marker { display: none; }
+.g-sec > summary:hover { background: var(--surface); }
+.g-sec-t { flex: none; font-weight: 700; font-size: var(--t-sm); }
+.g-sec-p { flex: 1; min-width: 0; font-size: var(--t-xs); color: var(--graphite-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+.g-empty { font-style: italic; }
+.g-sec-i::before { content: "+"; font-size: 20px; font-weight: 600; color: var(--graphite-3); }
+.g-sec[open] .g-sec-i::before { content: "–"; }
+.g-sec[open] > summary .g-sec-p { visibility: hidden; }
+.g-sec-b { padding: 4px 18px 16px; }
+.g-sec-b .field:last-child { margin-bottom: 4px; }
+.g-photo { width: 120px; height: 120px; border-radius: 14px; object-fit: cover; margin-right: 8px; }
+.g-foot { margin-top: 24px; padding-top: 16px; border-top: 1.5px solid var(--line); }
+
+:root[data-theme="dark"] .guide .g-row,
+:root[data-theme="dark"] .g-sec { background: var(--surface); }
+:root[data-theme="dark"] .guide .g-row:hover,
+:root[data-theme="dark"] .g-sec > summary:hover { background: var(--surface-2); }
+:root[data-theme="dark"] .guide-tabs button[aria-pressed="true"] { color: #ff7a8a; }
+:root[data-theme="dark"] .g-vis.on,
+:root[data-theme="dark"] .g-vis-toggle.on { background: #12331f; color: #8be0a8; border-color: #2c7a4f; }
+:root[data-theme="dark"] .g-vis-toggle.on .g-dot { background: #8be0a8; }
+
+/* ==========================================================================
+   Dark mode fixes
+   In dark mode --graphite turns light and --white turns dark. Things that put white text
+   on a --graphite fill ended up white-on-light, and the ghost-button colour rule beat a few
+   "pressed" styles, so their text vanished (the editor's Guide button when open).
+   ========================================================================== */
+:root[data-theme="dark"] .btn.bible-btn[aria-expanded="true"] { background: var(--graphite); color: #141519; border-color: var(--graphite); }
+:root[data-theme="dark"] .b-seg button[aria-pressed="true"],
+:root[data-theme="dark"] .gs-tabs button[aria-pressed="true"],
+:root[data-theme="dark"] .nt-tabs a[aria-current="page"],
+:root[data-theme="dark"] .tr-chip.plant,
+:root[data-theme="dark"] .star-pick button.zero[aria-checked="true"] { color: #141519; }
+/* Entry avatars: the darkest colour choice disappeared into the page, so give them a faint ring */
+:root[data-theme="dark"] .b-av { box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, .14); }
+:root[data-theme="dark"] .b-swatches button { box-shadow: inset 0 0 0 2px var(--white), 0 0 0 1px rgba(255, 255, 255, .18); }
+:root[data-theme="dark"] .ab-done { background: #12331f; color: #8be0a8; }
+:root[data-theme="dark"] .vip-grace { background: #3a1219; color: #ffb3bf; }
+:root[data-theme="dark"] .vp-ico.vp-ink { background: #262a4d; color: #c7cbff; }
+/* Disabled buttons: keep the label readable instead of grey on dark red */
+:root[data-theme="dark"] .btn:disabled { opacity: .6; }
+.g-side .b-seen .lbl { font-size: var(--t-sm); font-weight: 600; }
