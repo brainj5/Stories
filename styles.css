@@ -1808,8 +1808,8 @@ h1 .vip-tag { font-size: 12px; vertical-align: 0.3em; }
 .g-kit[aria-checked="true"] .g-kit-pick { background: var(--ultra); border-color: var(--ultra); color: #fff; }
 .g-kit-blurb { font-size: var(--t-xs); color: var(--graphite-3); }
 .g-kit ul { display: flex; flex-direction: column; gap: 6px; }
-.g-kit li { font-size: var(--t-xs); color: var(--graphite-2); display: flex; gap: 6px; align-items: baseline; }
-.g-kit li span { flex: none; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--graphite-3); min-width: 62px; }
+.g-kit li { position: relative; padding-left: 14px; font-size: var(--t-xs); line-height: 1.45; color: var(--graphite-2); }
+.g-kit li::before { content: ""; position: absolute; left: 0; top: .55em; width: 6px; height: 6px; border-radius: 50%; background: var(--graphite-3); }
 .g-kits-go { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin: 18px 0 8px; }
 
 /* Dark mode for the above */
@@ -1827,3 +1827,8 @@ h1 .vip-tag { font-size: 12px; vertical-align: 0.3em; }
 :root[data-theme="dark"] .g-st.g-st-knows { color: #ffb3bf; }
 :root[data-theme="dark"] .g-clash, :root[data-theme="dark"] .g-clash-warn { background: #3b2f0b; color: #ffd36b; }
 :root[data-theme="dark"] .g-st-dot.g-st-where { background: #8ab0ff; }
+
+/* The kit picker sits inside the list's grid: make it span the full width instead of one narrow cell */
+.guide .bible-grid > .g-kits { grid-column: 1 / -1; width: 100%; }
+.g-kits-kicker { margin: 0 0 4px !important; font-size: var(--t-xs) !important; font-weight: 600; color: var(--graphite-3) !important; }
+.g-kit-grid { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
