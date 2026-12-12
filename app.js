@@ -2240,7 +2240,87 @@
       if (e.kind === 'term') return [d.say ? `Say: ${d.say}` : '', d.facts].filter(Boolean).join(' · ');
       return d.facts || '';
     },
+
+    /* ---- Status by chapter (characters). Stored on the entry as details.status: [{ id, from, type, text }]. ---- */
+    /** What's true about a character as of a chapter: the latest "where" and "condition", plus everything they've learned. */
+    statusAt(e, chapterNum) {
+      const rows = (Array.isArray(e.details?.status) ? e.details.status : []).filter((r) => r.text && +r.from <= chapterNum).sort((a, b) => +a.from - +b.from);
+      const last = (t) => rows.filter((r) => r.type === t).pop();
+      return [last('where'), last('state'), ...rows.filter((r) => r.type === 'knows' || r.type === 'other')].filter(Boolean);
+    },
+
+    /* ---- Names that look alike ---- */
+    /** Rough "sounds like" key: same key = easy to mix up when reading fast (Ana / Anna). */
+    soundKey(s) {
+      const w = s.replace(/ph/g, 'f').replace(/ck|c|q/g, 'k').replace(/z/g, 's').replace(/(.)\1+/g, '$1');
+      return w.charAt(0) + w.slice(1).replace(/[aeiouyhw]/g, '');
+    },
+    /** Levenshtein distance, stopping early past 2 (we only care about 0, 1 or 2). */
+    dist(a, b) {
+      if (Math.abs(a.length - b.length) > 2) return 3;
+      let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+      for (let i = 1; i <= a.length; i++) {
+        const cur = [i];
+        for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = cur;
+      }
+      return prev[b.length];
+    },
+    /** Why two names could be mixed up, or '' if they look fine. */
+    lookAlike(x, y) {
+      const a = x.toLowerCase().replace(/[^\p{L}]/gu, ''); const b = y.toLowerCase().replace(/[^\p{L}]/gu, '');
+      if (a.length < 3 || b.length < 3) return '';
+      if (a === b) return 'Same name';
+      const d = bible.dist(a, b);
+      if (d === 1 && Math.min(a.length, b.length) >= 4) return '1 letter apart';
+      if (bible.soundKey(a) === bible.soundKey(b)) return 'Sounds the same';
+      if (d === 2 && Math.min(a.length, b.length) >= 6 && a[0] === b[0]) return 'Very close spelling';
+      return '';
+    },
+    /** Every pair of entries whose names or other names look alike, minus pairs the writer kept on purpose. */
+    clashes(all) {
+      const list = bible.list(all); const out = [];
+      for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+        const a = list[i]; const b = list[j];
+        if ((a.details?.name_ok || []).includes(b.id) || (b.details?.name_ok || []).includes(a.id)) continue;
+        let hit = null;
+        for (const x of bible.names(a)) { for (const y of bible.names(b)) { const why = bible.lookAlike(x, y); if (why) { hit = { a, b, x, y, why }; break; } } if (hit) break; }
+        if (hit) out.push(hit);
+      }
+      return out;
+    },
+
+    /* ---- Ideas drawer. Kept on the series' private notebook row (the writing-rules entry) as details.ideas. ---- */
+    ideas: (all) => (Array.isArray(bible.style(all)?.details?.ideas) ? bible.style(all).details.ideas : []),
+    async saveIdeas(novelId, ideas) {
+      const all = bible.cache[novelId] || [];
+      const nb = bible.style(all) || bible.blank(novelId, 'style');
+      nb.details = { ...(nb.details || {}), ideas };
+      await bible.save(nb);
+    },
   };
+  /** Status types for characters. "where" and "state" replace the one before; "knows" and "other" add up. */
+  const STATUS_TYPES = [
+    { k: 'where', label: 'Where they are', ph: 'Left for the city' },
+    { k: 'state', label: 'Condition', ph: 'Broken arm, missing, dead' },
+    { k: 'knows', label: 'Finds out', ph: 'Knows Mark’s secret' },
+    { k: 'other', label: 'Something else', ph: 'Turns 18, quits her job' },
+  ];
+  const STATUS_TYPE = Object.fromEntries(STATUS_TYPES.map((x) => [x.k, x]));
+  const IDEA_TYPES = [
+    { k: 'chapter', label: 'Upcoming chapter', many: 'Upcoming chapters' },
+    { k: 'scene', label: 'Cut scene', many: 'Cut scenes' },
+    { k: 'line', label: 'Line', many: 'Lines' },
+    { k: 'later', label: 'Maybe later', many: 'Maybe later' },
+  ];
+  const IDEA_TYPE = Object.fromEntries(IDEA_TYPES.map((x) => [x.k, x]));
+  /** Starter kits: a few empty entries that stories like this usually need. Nothing is written for the writer. */
+  const GUIDE_KITS = [
+    { k: 'horror', name: 'Horror', blurb: 'For dread that builds chapter by chapter.', entries: [['rule', 'What the monster can and can’t do'], ['place', 'Where it’s safe'], ['thread', 'What really happened here'], ['timeline', 'The first sign'], ['character', 'Who knows the truth']] },
+    { k: 'romance', name: 'Romance', blurb: 'For two people and everything in the way.', entries: [['character', 'Lead one'], ['character', 'Lead two'], ['timeline', 'First meeting'], ['thread', 'What keeps them apart'], ['timeline', 'The turning point']] },
+    { k: 'fantasy', name: 'Fantasy', blurb: 'For worlds with their own rules.', entries: [['rule', 'How the magic works'], ['place', 'Home town'], ['group', 'Who’s in charge'], ['term', 'A made-up word'], ['item', 'The thing everyone wants']] },
+    { k: 'mystery', name: 'Mystery', blurb: 'For clues readers can follow.', entries: [['thread', 'Who did it'], ['character', 'The detective'], ['character', 'First suspect'], ['item', 'The key clue'], ['timeline', 'The night it happened']] },
+  ];
   /** Round avatar: the entry's photo if it has one, else initials (characters) or a kind tag. Works for reader data too. */
   const bibleAvatar = (e, size = '') => {
     const img = safeImg(e.image || e.details?.image);
@@ -2270,17 +2350,22 @@
     const st = { kind: BIBLE_KIND[query.kind] ? query.kind : 'character', sel: query.e || null, q: '', tlMode: 'story', allKinds: (() => { try { return localStorage.getItem('sfb.bibleKinds') === 'all'; } catch { return false; } })() };
     if (st.sel) { const e = items().find((x) => x.id === st.sel); if (e) st.kind = e.kind; else st.sel = null; }
     const entryOpen = !!st.sel;
+    const view = !entryOpen && ['ideas', 'map'].includes(query.view) ? query.view : null; // Ideas drawer or connection map
+    const VIEW_LABEL = { ideas: 'Ideas', map: 'Map' };
+    if (view) setTitle(`${VIEW_LABEL[view]} · ${GUIDE_NAME}`);
     const listHash = (kind = st.kind) => `${guideHome}?kind=${kind}`;
     const openSecs = bible.openSecs; // which sections the writer has open, kept while they move between entries
 
-    app.innerHTML = `<div class="bible guide ${entryOpen ? 'is-entry' : 'is-list'}">
-      <div class="crumbs">${crumbTop}${entryOpen ? `<a href="${listHash()}">${GUIDE_NAME}</a> / ${esc(BIBLE_KIND[st.kind].label)}` : GUIDE_NAME}</div>
-      <header class="bible-head"><div><h1>${GUIDE_NAME}</h1>${entryOpen ? '' : `<p class="lead">Private notes on your characters, places and rules. Only you can see ${GUIDE_NAME}, unless you add an entry to the readers’ spoiler-safe “Who’s who”.</p>`}</div>
+    app.innerHTML = `<div class="bible guide ${entryOpen ? 'is-entry' : view ? 'is-' + view : 'is-list'}">
+      <div class="crumbs">${crumbTop}${entryOpen ? `<a href="${listHash()}">${GUIDE_NAME}</a> / ${esc(BIBLE_KIND[st.kind].label)}` : view ? `<a href="${listHash()}">${GUIDE_NAME}</a> / ${VIEW_LABEL[view]}` : GUIDE_NAME}</div>
+      <header class="bible-head"><div><h1>${GUIDE_NAME}</h1>${entryOpen || view ? '' : `<p class="lead">Private notes on your characters, places and rules. Only you can see ${GUIDE_NAME}, unless you add an entry to the readers’ spoiler-safe “Who’s who”.</p>`}</div>
         <div class="bible-head-actions"><button type="button" class="btn btn-ghost" id="bPreview">Preview as a reader</button><a class="btn btn-ghost" href="#/studio/novel/${n.id}/style">Writing rules</a><button class="btn btn-primary" id="bNew"></button></div></header>
       <nav class="guide-tabs" id="bNav" aria-label="${GUIDE_NAME} sections"></nav>
       ${entryOpen
         ? `<a class="guide-back" href="${listHash()}"><span aria-hidden="true">←</span> All ${esc(BIBLE_KIND[st.kind].label.toLowerCase())}</a><section class="guide-entry" id="bEdit" aria-label="Entry"></section>`
-        : `<section class="guide-list" aria-label="Entries"><div class="guide-search"><label class="sr-only" for="bSearch">Search ${GUIDE_NAME}</label><input class="input" id="bSearch" type="search" placeholder="Search names, nicknames, notes"><p class="guide-hint" id="bHint"></p></div><div id="bTools"></div><div class="bible-grid is-rows" id="bGrid"></div></section>`}
+        : view === 'ideas' ? '<section class="guide-ideas" id="bIdeas" aria-label="Ideas"></section>'
+        : view === 'map' ? '<section class="guide-map" id="bMap" aria-label="Connection map"></section>'
+        : `<section class="guide-list" aria-label="Entries"><div class="guide-search"><label class="sr-only" for="bSearch">Search ${GUIDE_NAME}</label><input class="input" id="bSearch" type="search" placeholder="Search names, nicknames, notes"><p class="guide-hint" id="bHint"></p></div><div id="bClashList"></div><div id="bTools"></div><div class="bible-grid is-rows" id="bGrid"></div></section>`}
     </div>`;
     const setSearch = (v) => { st.q = v; const s = $('#bSearch'); if (s) s.value = v; };
 
@@ -2296,8 +2381,11 @@
       const quietIds = new Set(quiet().map((x) => x.e.id));
       const shown = BIBLE_KINDS.filter((x) => st.allKinds || CORE_KINDS.has(x.k) || x.k === st.kind || items().some((e) => e.kind === x.k));
       const hiddenCount = BIBLE_KINDS.length - shown.length;
-      $('#bNav').innerHTML = shown.map((x) => { const count = items().filter((e) => e.kind === x.k).length; const warn = x.k === 'thread' && quietIds.size; return `<button type="button" data-kind="${x.k}" aria-pressed="${!st.q && st.kind === x.k}"><span>${x.label}</span><span class="c">${warn ? `<span class="b-dot" title="${quietIds.size} quiet"></span>` : ''}${count}</span></button>`; }).join('')
-        + (hiddenCount ? `<button type="button" class="b-morekinds" data-allkinds="1">+ More kinds</button>` : st.allKinds ? '<button type="button" class="b-morekinds" data-allkinds="0">Fewer kinds</button>' : '');
+      $('#bNav').innerHTML = shown.map((x) => { const count = items().filter((e) => e.kind === x.k).length; const warn = x.k === 'thread' && quietIds.size; return `<button type="button" data-kind="${x.k}" aria-pressed="${!st.q && !view && st.kind === x.k}"><span>${x.label}</span><span class="c">${warn ? `<span class="b-dot" title="${quietIds.size} quiet"></span>` : ''}${count}</span></button>`; }).join('')
+        + (hiddenCount ? `<button type="button" class="b-morekinds" data-allkinds="1">+ More kinds</button>` : st.allKinds ? '<button type="button" class="b-morekinds" data-allkinds="0">Fewer kinds</button>' : '')
+        + `<span class="guide-sep" aria-hidden="true"></span>`
+        + `<button type="button" data-view="ideas" aria-pressed="${view === 'ideas'}"><span>Ideas</span><span class="c">${bible.ideas(all).filter((x) => !x.used).length}</span></button>`
+        + `<button type="button" data-view="map" aria-pressed="${view === 'map'}"><span>Map</span></button>`;
       const hint = $('#bHint');
       if (hint) hint.innerHTML = st.kind === 'thread' && !st.q
         ? '<b>Open questions</b> are mysteries you’ve set up for readers, like a locked door or a stranger’s name. You’ll be warned if one isn’t mentioned for 3 chapters.'
@@ -2317,8 +2405,45 @@
         <span class="tr-steps">${steps}${end}</span></button>`;
     };
 
+    /* Names that look alike: one quiet line above the list, opens to show the pairs. */
+    function paintClashList() {
+      const box = $('#bClashList'); if (!box) return;
+      const pairs = bible.clashes(all);
+      box.innerHTML = pairs.length ? `<details class="g-clash"><summary><span class="g-clash-ico" aria-hidden="true">!</span>${pairs.length === 1 ? '1 pair of names looks' : pairs.length + ' pairs of names look'} alike<span class="g-clash-more">Show</span></summary>
+        <ul>${pairs.map((x) => `<li><button type="button" class="b-linkbtn" data-sel="${x.a.id}">${esc(x.x)}</button> · <button type="button" class="b-linkbtn" data-sel="${x.b.id}">${esc(x.y)}</button><span>${esc(x.why)}</span></li>`).join('')}</ul>
+        <p class="hint">Readers skim names, so these are easy to mix up. Open one to rename it, or keep it on purpose.</p></details>` : '';
+    }
+    $('#bClashList')?.addEventListener('click', (ev) => { const b = ev.target.closest('[data-sel]'); if (b) select(b.dataset.sel); });
+
+    /* Starter kits, shown only while The Guide is empty. */
+    const kitKey = `sfb.kitSkip.${n.id}`;
+    const kitSkipped = () => { try { return localStorage.getItem(kitKey) === '1'; } catch { return false; } };
+    let kitPick = 'horror';
+    const kitPicker = () => `<div class="g-kits">
+        <div class="g-kits-head"><h2>Start with a kit, or start blank</h2><p>A kit adds a few empty entries that stories like yours usually need. Fill in what helps and delete the rest.</p></div>
+        <div class="g-kit-grid" role="radiogroup" aria-label="Starter kits">${GUIDE_KITS.map((k) => `<button type="button" class="g-kit" role="radio" data-kit="${k.k}" aria-checked="${k.k === kitPick}"><span class="g-kit-top"><b>${esc(k.name)}</b><span class="g-kit-pick">${k.k === kitPick ? 'Selected' : 'Pick'}</span></span><span class="g-kit-blurb">${esc(k.blurb)}</span><ul>${k.entries.map(([kind, name]) => `<li><span>${esc(BIBLE_KIND[kind].one)}</span>${esc(name)}</li>`).join('')}</ul></button>`).join('')}</div>
+        <div class="g-kits-go"><button type="button" class="btn btn-primary" data-kit-add>Add the ${esc(GUIDE_KITS.find((k) => k.k === kitPick).name)} kit (${GUIDE_KITS.find((k) => k.k === kitPick).entries.length} entries)</button><button type="button" class="btn btn-ghost" data-kit-skip>Start blank</button></div>
+        <p class="hint" style="text-align:center">Kits only add empty entries. Nothing is written for you.</p></div>`;
+    $('#bGrid')?.addEventListener('click', async (ev) => {
+      const k = ev.target.closest('[data-kit]'); if (k) { kitPick = k.dataset.kit; paintList(); return; }
+      if (ev.target.closest('[data-kit-skip]')) { try { localStorage.setItem(kitKey, '1'); } catch {} paintList(); return; }
+      const add = ev.target.closest('[data-kit-add]'); if (!add) return;
+      add.disabled = true; add.textContent = 'Adding…';
+      const kit = GUIDE_KITS.find((x) => x.k === kitPick);
+      try {
+        for (const [kind, name] of kit.entries) {
+          const e = bible.blank(n.id, kind); e.name = name; if (kind === 'thread') e.role = name;
+          await bible.save(e);
+        }
+      } catch (err) { toast(err.message); add.disabled = false; return; }
+      toast(`${kit.name} kit added`); st.kind = kit.entries[0][0]; history.replaceState(null, '', listHash()); paintNav(); paintList();
+    });
+
     function paintList() {
       const grid = $('#bGrid'); if (!grid) return; // an entry is open, so there's no list on this page
+      paintClashList();
+      if (!items().length && !st.q && !kitSkipped()) { $('#bTools').innerHTML = ''; grid.classList.remove('is-rows'); grid.innerHTML = kitPicker(); return; }
+      grid.classList.add('is-rows');
       const list = visible(); const quietMap = new Map(quiet().map((x) => [x.e.id, x.gap]));
       const tools = $('#bTools');
       if (!st.q && st.kind === 'thread') {
@@ -2393,8 +2518,20 @@
           </section>`);
 
       let secs = '';
+      const latest = chapters.reduce((m, c) => Math.max(m, c.chapter_number), 0);
+      const statusRows = (Array.isArray(d.status) ? d.status : []).slice().sort((a, b) => +a.from - +b.from);
+      const statusNow = bible.statusAt(e, latest || 1);
+      const statusSec = sec('status', 'Status by chapter', statusNow.length ? esc(statusNow.map((r) => r.text).join(' · ')) : '<span class="g-empty">Not set</span>', `<div data-noread>
+          ${statusNow.length ? `<div class="g-status-now"><span class="lbl">${latest ? `Now (as of Ch. ${latest})` : 'Now'}</span>${statusNow.map((r) => `<span class="g-st g-st-${r.type}">${esc(r.text)}</span>`).join('')}</div>` : ''}
+          ${statusRows.length ? `<ol class="g-status-list">${statusRows.map((r) => `<li class="g-st-row"><span class="g-st-dot g-st-${r.type}" aria-hidden="true"></span><div><span class="g-st-ch">Ch. ${esc(r.from)} · ${esc(STATUS_TYPE[r.type]?.label || 'Note')}</span><p>${esc(r.text)}</p></div><button type="button" class="b-link-x" data-unstatus="${esc(r.id)}" aria-label="Remove this change">×</button></li>`).join('')}</ol>` : '<p class="hint" style="margin:0 0 12px">Track where they are, what state they’re in and what they know, chapter by chapter. The chapter editor shows it while you write.</p>'}
+          <div class="g-st-add">
+            <div class="field"><label for="stFrom">From chapter</label><select class="select" id="stFrom">${chapters.map((c) => `<option value="${c.chapter_number}" ${c.chapter_number === latest ? 'selected' : ''}>Ch. ${c.chapter_number}</option>`).join('')}<option value="${latest + 1}" ${latest ? '' : 'selected'}>Ch. ${latest + 1} (not written yet)</option></select></div>
+            <div class="field"><label for="stType">What changes</label><select class="select" id="stType">${STATUS_TYPES.map((t) => `<option value="${t.k}">${esc(t.label)}</option>`).join('')}</select></div>
+            <div class="field g-st-text"><label for="stText">Details</label><input class="input" id="stText" maxlength="120" placeholder="${esc(STATUS_TYPES[0].ph)}"></div>
+            <button type="button" class="btn btn-sm" id="stAdd">Add</button>
+          </div></div>`);
       if (e.kind === 'character') {
-        secs = photoSec
+        secs = statusSec + photoSec
           + sec('look', 'Looks', peek(d.appearance), area('bLook', 'Appearance', d.appearance, 'Eye colour, scars, what they always wear'))
           + sec('wants', 'What they want', peek(d.wants), area('bWants', 'What they want', d.wants, 'The thing they’d cross the world for'))
           + sec('voice', 'Voice', peek(d.voice), area('bVoice', 'How they talk', d.voice, 'Short sentences? Never swears?'))
@@ -2424,6 +2561,7 @@
       box.innerHTML = `<form id="bForm" autocomplete="off">
         <div class="b-edit-head g-head">${bibleAvatar(e, 'xl')}<div class="g-head-t"><label class="sr-only" for="bName">Name</label><input class="b-name" id="bName" value="${esc(e.name)}" maxlength="80" required><div class="muted small">${esc(K.one.charAt(0).toUpperCase() + K.one.slice(1))}${e.first_chapter ? ` · first in Ch. ${e.first_chapter}` : ''}<span class="b-state" id="bState" aria-live="polite"></span></div></div>
           <label class="g-vis-toggle ${e.reader_visible ? 'on' : ''}" id="bVisWrap"><input type="checkbox" id="bVis" class="sr-only" ${e.reader_visible ? 'checked' : ''}><span class="g-dot" aria-hidden="true"></span><span id="bVisLbl">${e.reader_visible ? 'Shown in Who’s who' : 'Hidden from readers'}</span></label></div>
+        <div id="bClash" data-noread></div>
 
         <div class="g-cols">
           <div class="g-main">
@@ -2462,6 +2600,15 @@
 
 
       const f = $('#bForm');
+      /** Warns when this entry's name looks like another entry's. Repaints as the name is typed. */
+      const paintClash = () => {
+        const mine = bible.clashes(all).filter((x) => x.a.id === e.id || x.b.id === e.id);
+        $('#bClash').innerHTML = mine.map((x) => { const other = x.a.id === e.id ? x.b : x.a; const myName = x.a.id === e.id ? x.x : x.y; const theirs = x.a.id === e.id ? x.y : x.x;
+          return `<div class="g-clash-warn" role="status"><span class="g-clash-ico" aria-hidden="true">!</span><div><b>“${esc(myName)}” looks a lot like “${esc(theirs)}”</b><p>${esc(x.why)}. ${esc(theirs)} is a ${esc(BIBLE_KIND[other.kind].one)} in ${GUIDE_NAME}. Readers skim names, so these are easy to mix up.</p>
+            <div class="g-clash-acts"><button type="button" class="btn btn-sm" data-rename>Pick another name</button><button type="button" class="btn btn-ghost btn-sm" data-name-ok="${other.id}">Keep it, it’s on purpose</button><button type="button" class="b-linkbtn" data-go="${other.id}">Open ${esc(other.name)}</button></div></div></div>`; }).join('');
+      };
+      paintClash();
+      $('#bName').addEventListener('input', paintClash); $('#bAlias').addEventListener('input', paintClash);
       const read = () => {
         const name = $('#bName').value.trim();
         e.name = name || e.name; e.role = $('#bRole').value.trim();
@@ -2521,6 +2668,9 @@
         await commit(); $$('.b-stage textarea', box).pop()?.focus();
       });
       box.onclick = async (ev) => {
+        const us = ev.target.closest('[data-unstatus]'); if (us) { read(); e.details.status = (e.details.status || []).filter((r) => r.id !== us.dataset.unstatus); await commit(); return; }
+        if (ev.target.closest('[data-rename]')) { const nm = $('#bName'); nm.focus(); nm.select(); return; }
+        const ok = ev.target.closest('[data-name-ok]'); if (ok) { read(); e.details.name_ok = [...new Set([...(e.details.name_ok || []), ok.dataset.nameOk])]; await commit(); toast('Kept. It won’t be flagged again.'); return; }
         const un = ev.target.closest('[data-unstage]'); if (un) { read(); e.details.stages = e.details.stages.filter((_, i) => i !== +un.dataset.unstage); await commit(); return; }
         const go = ev.target.closest('[data-go]'); if (go) { const o = items().find((x) => x.id === go.dataset.go); if (o) select(o.id); return; }
         const ul = ev.target.closest('[data-unlink]'); if (ul) {
@@ -2546,6 +2696,15 @@
           paintList(); paintEdit();
         }
       };
+      const stType = $('#stType');
+      stType?.addEventListener('change', () => { $('#stText').placeholder = STATUS_TYPE[stType.value].ph; });
+      $('#stAdd')?.addEventListener('click', async () => {
+        const text = $('#stText').value.trim(); if (!text) { toast('Write what changes first.'); $('#stText').focus(); return; }
+        read();
+        e.details.status = [...(e.details.status || []), { id: uid(), from: +$('#stFrom').value || 1, type: stType.value, text }].slice(0, 80);
+        openSecs.add('status'); await commit(); $('#stText')?.focus();
+      });
+      $('#stText')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); $('#stAdd').click(); } });
       $('#bHintAdd')?.addEventListener('change', async (ev) => {
         const h = +ev.target.value; if (!h) return; read(); const dd = e.details;
         dd.hints_remove = (dd.hints_remove || []).filter((x) => x !== h);
@@ -2576,6 +2735,107 @@
         if (img) api.covers.remove(img);
         all = bible.cache[n.id]; toast('Entry deleted'); location.replace(listHash(e.kind));
       });
+    }
+
+    /* ---------------- Ideas drawer: upcoming chapter ideas, cut scenes, lines and "maybe later" ---------------- */
+    const ideaSt = { filter: IDEA_TYPE[query.f] || query.f === 'used' ? query.f : 'all', editing: null, type: 'chapter' };
+    const chStatus = (num) => { const c = chapters.find((x) => x.chapter_number === +num); return !c ? { k: 'later', label: 'Planned', c } : c.status === 'published' ? { k: 'done', label: 'Published', c } : { k: 'now', label: 'Writing now', c }; };
+    function paintIdeas() {
+      const box = $('#bIdeas'); if (!box) return;
+      const ideas = bible.ideas(all);
+      const latest = chapters.reduce((m, c) => Math.max(m, c.chapter_number), 0);
+      const editing = ideas.find((x) => x.id === ideaSt.editing) || null;
+      const type = editing ? (ideaSt.editType || editing.type) : ideaSt.type;
+      const isDone = (x) => x.used || (x.type === 'chapter' && chStatus(x.ch).k === 'done');
+      const count = (k) => ideas.filter((x) => (k === 'used' ? isDone(x) : !isDone(x) && (k === 'all' || x.type === k))).length;
+      const shown = ideas.filter((x) => (ideaSt.filter === 'used' ? isDone(x) : !isDone(x) && (ideaSt.filter === 'all' || x.type === ideaSt.filter)));
+      const chapterIdeas = shown.filter((x) => x.type === 'chapter').sort((a, b) => (+a.ch || 999) - (+b.ch || 999));
+      const otherIdeas = shown.filter((x) => x.type !== 'chapter').sort((a, b) => (b.at || 0) - (a.at || 0));
+      const about = (x) => { const o = x.about && items().find((y) => y.id === x.about); return o ? `<a class="g-idea-about" href="${guideHome}?e=${o.id}">${bibleAvatar(o, 'xs')}${esc(o.name)}</a>` : ''; };
+      const acts = (x) => `<div class="g-idea-acts"><button type="button" class="btn btn-ghost btn-sm" data-idea-edit="${x.id}">Edit</button>${x.type === 'chapter' && chStatus(x.ch).c ? `<a class="btn btn-ghost btn-sm" href="#/studio/novel/${n.id}/ch/${chStatus(x.ch).c.id}">Open chapter</a>` : ''}<button type="button" class="btn btn-ghost btn-sm" data-idea-used="${x.id}">${x.used ? 'Move back' : 'Mark as used'}</button>${x.type === 'chapter' ? '' : `<button type="button" class="btn btn-ghost btn-sm" data-idea-copy="${x.id}">Copy</button>`}<button type="button" class="b-linkbtn g-idea-del" data-idea-del="${x.id}">Delete</button></div>`;
+      const aboutOpts = items().slice().sort((a, b) => a.name.localeCompare(b.name)).map((o) => `<option value="${o.id}" ${editing && editing.about === o.id ? 'selected' : ''}>${esc(o.name)} (${esc(BIBLE_KIND[o.kind].one)})</option>`).join('');
+      const nextCh = editing && editing.type === 'chapter' ? editing.ch : Math.max(latest + 1, ...ideas.filter((x) => x.type === 'chapter' && !isDone(x)).map((x) => +x.ch + 1 || 0));
+      box.innerHTML = `<div class="g-view-head"><h2>Ideas</h2><p>Upcoming chapters, cut scenes, lines you love and “maybe later” plans. Only you see these.</p></div>
+        <form class="g-idea-form" id="idForm" autocomplete="off">
+          <div class="g-idea-types" role="radiogroup" aria-label="Kind of idea">${IDEA_TYPES.map((t) => `<button type="button" role="radio" data-idea-type="${t.k}" aria-checked="${t.k === type}">${esc(t.label)}</button>`).join('')}</div>
+          ${type === 'chapter' ? `<div class="g-two"><div class="field" style="flex:0 1 160px"><label for="idCh">Chapter</label><input class="input" id="idCh" type="number" min="1" max="9999" value="${esc(nextCh)}"></div><div class="field"><label for="idTitle">Title <span class="muted">(optional)</span></label><input class="input" id="idTitle" maxlength="120" value="${esc(editing?.title || '')}" placeholder="The Second Letter"></div></div>` : ''}
+          <div class="field"><label for="idText">${type === 'chapter' ? 'What happens' : type === 'line' ? 'The line' : 'Your idea'}</label><textarea class="textarea" id="idText" rows="${type === 'line' ? 2 : 3}" maxlength="2000" placeholder="${esc({ chapter: 'Lisa finds a letter in Mark’s coat from someone she’s never heard of.', scene: 'The scene you cut, so it isn’t lost', line: '“A line you love but haven’t found a place for.”', later: 'A twist, a side story, a second book…' }[type])}">${esc(editing?.text || '')}</textarea></div>
+          <div class="g-idea-row">${aboutOpts ? `<div class="field" style="flex:1 1 240px;margin:0"><label for="idAbout">About <span class="muted">(optional)</span></label><select class="select" id="idAbout"><option value="">Nobody in particular</option>${aboutOpts}</select></div>` : ''}
+            <div class="g-idea-btns">${editing ? '<button type="button" class="btn btn-ghost" data-idea-cancel>Cancel</button>' : ''}<button type="submit" class="btn btn-primary">${editing ? 'Save changes' : 'Save idea'}</button></div></div>
+        </form>
+        <div class="g-idea-filters" role="group" aria-label="Show">${[['all', 'All'], ...IDEA_TYPES.map((t) => [t.k, t.many]), ['used', 'Used']].map(([k, label]) => `<button type="button" data-idea-filter="${k}" aria-pressed="${ideaSt.filter === k}">${esc(label)} <span class="c">${count(k)}</span></button>`).join('')}</div>
+        ${chapterIdeas.length ? `<section class="g-idea-sec" aria-label="Upcoming chapters">${ideaSt.filter === 'all' ? '<h3>Upcoming chapters</h3>' : ''}<ol class="g-plan">${chapterIdeas.map((x) => { const cs = chStatus(x.ch); return `<li class="g-plan-row is-${cs.k}"><span class="g-plan-ch">Ch. ${esc(x.ch || '?')}</span><div class="g-plan-t">${x.title ? `<b>${esc(x.title)}</b>` : ''}<p>${esc(x.text)}</p>${about(x)}${acts(x)}</div><span class="g-plan-st">${cs.label}</span></li>`; }).join('')}</ol></section>` : ''}
+        ${otherIdeas.length ? `<section class="g-idea-sec" aria-label="Other ideas">${ideaSt.filter === 'all' && chapterIdeas.length ? '<h3>Everything else</h3>' : ''}<div class="g-idea-grid">${otherIdeas.map((x) => `<article class="g-idea"><div class="g-idea-top"><span class="g-idea-tag t-${x.type}">${esc(IDEA_TYPE[x.type]?.label || 'Idea')}</span>${about(x)}</div><p class="${x.type === 'line' ? 'g-idea-line' : ''}">${esc(x.text)}</p>${acts(x)}</article>`).join('')}</div></section>` : ''}
+        ${!chapterIdeas.length && !otherIdeas.length ? `<div class="b-empty">${ideaSt.filter === 'used' ? 'Nothing used yet. Ideas you mark as used, and chapter ideas once that chapter is published, show up here.' : ideas.length ? 'Nothing here.' : 'No ideas yet. Save your first one above.'}</div>` : ''}`;
+    }
+    const saveIdeas = async (ideas) => { try { await bible.saveIdeas(n.id, ideas); all = bible.cache[n.id]; } catch (err) { toast(err.message); } paintIdeas(); paintNav(); };
+    $('#bIdeas')?.addEventListener('click', async (ev) => {
+      const ideas = bible.ideas(all).slice();
+      const t = ev.target.closest('[data-idea-type]'); if (t) {
+        const keep = { text: $('#idText')?.value || '' };
+        if (ideaSt.editing) ideaSt.editType = t.dataset.ideaType; else ideaSt.type = t.dataset.ideaType;
+        paintIdeas(); if (keep.text) $('#idText').value = keep.text; $('#idText').focus(); return;
+      }
+      const fl = ev.target.closest('[data-idea-filter]'); if (fl) { ideaSt.filter = fl.dataset.ideaFilter; history.replaceState(null, '', `${guideHome}?view=ideas${ideaSt.filter === 'all' ? '' : '&f=' + ideaSt.filter}`); paintIdeas(); return; }
+      const ed = ev.target.closest('[data-idea-edit]'); if (ed) { ideaSt.editing = ed.dataset.ideaEdit; ideaSt.editType = null; paintIdeas(); $('#idForm').scrollIntoView({ block: 'center', behavior: 'smooth' }); $('#idText').focus(); return; }
+      if (ev.target.closest('[data-idea-cancel]')) { ideaSt.editing = null; ideaSt.editType = null; paintIdeas(); return; }
+      const us = ev.target.closest('[data-idea-used]'); if (us) { const x = ideas.find((y) => y.id === us.dataset.ideaUsed); if (x) { x.used = !x.used; await saveIdeas(ideas); toast(x.used ? 'Moved to Used' : 'Moved back'); } return; }
+      const cp = ev.target.closest('[data-idea-copy]'); if (cp) { const x = ideas.find((y) => y.id === cp.dataset.ideaCopy); try { await navigator.clipboard.writeText(x.text); toast('Copied'); } catch { toast('Couldn’t copy. Select the text and copy it instead.'); } return; }
+      const del = ev.target.closest('[data-idea-del]'); if (del) {
+        if (!(await askConfirm('This idea will be deleted for good.', { title: 'Delete this idea?', ok: 'Delete', danger: true }))) return;
+        if (ideaSt.editing === del.dataset.ideaDel) ideaSt.editing = null;
+        await saveIdeas(ideas.filter((y) => y.id !== del.dataset.ideaDel)); return;
+      }
+    });
+    $('#bIdeas')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const text = $('#idText').value.trim(); if (!text) { toast('Write your idea first.'); $('#idText').focus(); return; }
+      const ideas = bible.ideas(all).slice();
+      const type = ideaSt.editing ? (ideaSt.editType || ideas.find((y) => y.id === ideaSt.editing)?.type || 'scene') : ideaSt.type;
+      const fields = { type, text, about: $('#idAbout')?.value || null };
+      if (type === 'chapter') { fields.ch = Math.max(1, Math.round(+$('#idCh').value || 1)); fields.title = $('#idTitle').value.trim(); }
+      if (ideaSt.editing) { const i = ideas.findIndex((y) => y.id === ideaSt.editing); if (i >= 0) ideas[i] = { ...ideas[i], ...fields }; ideaSt.editing = null; ideaSt.editType = null; }
+      else ideas.push({ id: uid(), at: now(), used: false, ...fields });
+      if (ideas.length > 300) { toast('That’s 300 ideas, the most one story can hold. Delete a few first.'); return; }
+      await saveIdeas(ideas); toast('Idea saved');
+    });
+
+    /* ---------------- Connection map: every link between entries, drawn as a web ---------------- */
+    const mapSt = { privateOn: true };
+    function paintMap() {
+      const box = $('#bMap'); if (!box) return;
+      const edges = [];
+      for (const o of items()) (o.details?.links || []).forEach((l) => { const other = bible.byId(all, l.to); if (other && other.kind !== 'style' && (mapSt.privateOn || !l.hide)) edges.push({ a: o, b: other, label: l.label, hide: !!l.hide }); });
+      const ids = [...new Set(edges.flatMap((x) => [x.a.id, x.b.id]))];
+      const nodes = ids.map((id) => ({ e: bible.byId(all, id) }));
+      const W = 1000; const H = Math.max(520, Math.min(900, 300 + nodes.length * 22));
+      // Small force layout: nodes push apart, links pull together. Same input always gives the same picture.
+      nodes.forEach((p, i) => { const a = (i / Math.max(1, nodes.length)) * Math.PI * 2; p.x = W / 2 + Math.cos(a) * W * 0.3; p.y = H / 2 + Math.sin(a) * H * 0.3; });
+      const idx = new Map(nodes.map((p, i) => [p.e.id, i]));
+      for (let it = 0; it < 300; it++) {
+        nodes.forEach((p) => { p.fx = (W / 2 - p.x) * 0.01; p.fy = (H / 2 - p.y) * 0.01; });
+        for (let i = 0; i < nodes.length; i++) for (let j = i + 1; j < nodes.length; j++) {
+          const p = nodes[i]; const q = nodes[j]; let dx = p.x - q.x; let dy = p.y - q.y; const d2 = Math.max(dx * dx + dy * dy, 100); const f = 60000 / d2; const d = Math.sqrt(d2); dx /= d; dy /= d;
+          p.fx += dx * f; p.fy += dy * f; q.fx -= dx * f; q.fy -= dy * f;
+        }
+        for (const x of edges) { const p = nodes[idx.get(x.a.id)]; const q = nodes[idx.get(x.b.id)]; const dx = q.x - p.x; const dy = q.y - p.y; const d = Math.max(1, Math.hypot(dx, dy)); const f = (d - 180) * 0.05; p.fx += (dx / d) * f; p.fy += (dy / d) * f; q.fx -= (dx / d) * f; q.fy -= (dy / d) * f; }
+        const step = 1 - it / 300;
+        nodes.forEach((p) => { p.x = Math.min(W - 70, Math.max(70, p.x + Math.max(-30, Math.min(30, p.fx)) * step)); p.y = Math.min(H - 60, Math.max(50, p.y + Math.max(-30, Math.min(30, p.fy)) * step)); });
+      }
+      const shape = (p) => { const e = p.e; const c = esc(e.color || '#17181c'); const tag = esc(e.kind === 'character' ? initials(e.name) : (BIBLE_KIND[e.kind]?.one || '').slice(0, 2).toUpperCase());
+        const body = e.kind === 'thread' ? `<circle r="24" class="gm-q"/><text class="gm-qt" dy="6">?</text>` : ['place', 'group', 'item', 'rule', 'term'].includes(e.kind) ? `<rect x="-24" y="-24" width="48" height="48" rx="12" fill="${c}"/><text class="gm-in" dy="4">${tag}</text>` : `<circle r="26" fill="${c}"/><text class="gm-in" dy="5">${tag}</text>`;
+        return `<a href="${guideHome}?e=${e.id}" class="gm-node" transform="translate(${p.x.toFixed(1)},${p.y.toFixed(1)})" aria-label="${esc(e.name)}, ${esc(BIBLE_KIND[e.kind].one)}">${body}<text class="gm-name" y="44">${esc(e.name.length > 22 ? e.name.slice(0, 21) + '…' : e.name)}</text></a>`; };
+      const privCount = items().reduce((m, o) => m + (o.details?.links || []).filter((l) => l.hide).length, 0);
+      box.innerHTML = `<div class="g-view-head"><h2>Connection map</h2><p>Drawn from the connections on your entries. Click a name to open it.</p></div>
+        ${privCount ? `<label class="b-check g-map-opt"><input type="checkbox" id="gmPriv" ${mapSt.privateOn ? 'checked' : ''}> Show private links (${privCount})</label>` : ''}
+        ${edges.length ? `<div class="g-map-wrap"><svg class="g-map" viewBox="0 0 ${W} ${H}" role="img" aria-label="Map of ${nodes.length} entries and ${edges.length} connections. The same connections are listed below.">
+            <g>${edges.map((x) => { const p = nodes[idx.get(x.a.id)]; const q = nodes[idx.get(x.b.id)]; return `<line x1="${p.x.toFixed(1)}" y1="${p.y.toFixed(1)}" x2="${q.x.toFixed(1)}" y2="${q.y.toFixed(1)}" class="gm-edge ${x.hide ? 'is-private' : ''}"/>`; }).join('')}</g>
+            <g>${edges.map((x) => { const p = nodes[idx.get(x.a.id)]; const q = nodes[idx.get(x.b.id)]; return `<text x="${((p.x + q.x) / 2).toFixed(1)}" y="${((p.y + q.y) / 2 - 6).toFixed(1)}" class="gm-label ${x.hide ? 'is-private' : ''}">${esc(x.label.toLowerCase())}</text>`; }).join('')}</g>
+            <g>${nodes.map(shape).join('')}</g></svg>
+            <div class="g-map-key"><span><i class="k-dot"></i>People</span><span><i class="k-sq"></i>Places, groups, things</span><span><i class="k-q"></i>Open questions</span>${privCount ? '<span><i class="k-priv"></i>Private link</span>' : ''}</div></div>
+          <details class="g-map-list"><summary>Every connection as a list (${edges.length})</summary><ul>${edges.map((x) => `<li><a href="${guideHome}?e=${x.a.id}">${esc(x.a.name)}</a> <span>${esc(x.label.toLowerCase())}</span> <a href="${guideHome}?e=${x.b.id}">${esc(x.b.name)}</a>${x.hide ? ' <span class="b-priv">Private</span>' : ''}</li>`).join('')}</ul></details>`
+        : `<div class="b-empty">${ICON_PEOPLE}<p>No connections yet. Open an entry and add one under Connections, like “Lisa is partner of Mark”, and it shows up here.</p></div>`}`;
+      $('#gmPriv')?.addEventListener('change', (ev) => { mapSt.privateOn = ev.target.checked; paintMap(); });
     }
 
     /* Preview as a reader: pick how far a reader has got and see exactly what they get, plus what's hidden and why. */
@@ -2629,9 +2889,10 @@
     const select = async (id) => { await flush(); go(`${guideHome}?e=${id}`.slice(1)); };
     $('#bNav').addEventListener('click', async (ev) => {
       const mk = ev.target.closest('[data-allkinds]'); if (mk) { st.allKinds = mk.dataset.allkinds === '1'; try { localStorage.setItem('sfb.bibleKinds', st.allKinds ? 'all' : ''); } catch {} paintNav(); return; }
+      const v = ev.target.closest('[data-view]'); if (v) { await flush(); if (v.dataset.view !== view) go(`${guideHome}?view=${v.dataset.view}`.slice(1)); return; }
       const b = ev.target.closest('[data-kind]'); if (!b) return;
       await flush();
-      if (entryOpen) { go(listHash(b.dataset.kind).slice(1)); return; }
+      if (entryOpen || view) { go(listHash(b.dataset.kind).slice(1)); return; }
       st.kind = b.dataset.kind; setSearch('');
       history.replaceState(null, '', listHash());
       paintNav(); paintList();
@@ -2648,7 +2909,7 @@
     });
     if (query.new && BIBLE_KIND[query.new]) { st.kind = query.new; history.replaceState(null, '', listHash()); paintNav(); $('#bNew').click(); return; }
 
-    paintNav(); paintList(); paintEdit();
+    paintNav(); paintList(); paintEdit(); paintIdeas(); paintMap();
     if (entryOpen && query.fresh) { history.replaceState(null, '', `${guideHome}?e=${st.sel}`); const nm = $('#bName'); nm?.focus(); nm?.select(); }
     const onKey = (ev) => { if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') { ev.preventDefault(); flush().then(() => toast('Saved')); } };
     document.addEventListener('keydown', onKey);
@@ -2738,8 +2999,9 @@
       const d = e.details || {}; const more = expanded.has(e.id);
       const facts = bible.facts(e);
       const links = bible.linksOf(e, all);
-      const rows = e.kind === 'character' ? [['Appearance', d.appearance], ['Wants', d.wants], ['Voice', d.voice], ['Knows', d.knows], ['Arc', d.arc]] : e.kind === 'term' ? [['Say it', d.say], ['Meaning', d.facts]] : [['Key facts', d.facts]];
-      return `<li class="bd-item ${more ? 'open' : ''}"><button type="button" data-x="${e.id}" aria-expanded="${more}">${bibleAvatar(e, 'sm')}<span class="bd-t"><b>${esc(e.name)}</b><span>${esc(e.role || BIBLE_KIND[e.kind].label)}</span></span></button>
+      const now = e.kind === 'character' ? bible.statusAt(e, c.chapter_number).map((r) => r.text).join(' · ') : '';
+      const rows = e.kind === 'character' ? [['Right now', now], ['Appearance', d.appearance], ['Wants', d.wants], ['Voice', d.voice], ['Knows', d.knows], ['Arc', d.arc]] : e.kind === 'term' ? [['Say it', d.say], ['Meaning', d.facts]] : [['Key facts', d.facts]];
+      return `<li class="bd-item ${more ? 'open' : ''}"><button type="button" data-x="${e.id}" aria-expanded="${more}">${bibleAvatar(e, 'sm')}<span class="bd-t"><b>${esc(e.name)}</b><span>${esc(e.role || BIBLE_KIND[e.kind].label)}</span>${now && !more ? `<span class="bd-now">${esc(now)}</span>` : ''}</span></button>
         ${facts && !more ? `<p class="bd-facts">${esc(facts)}</p>` : ''}
         ${more ? `<dl class="bd-more">${rows.filter((r) => r[1]).map((r) => `<dt>${r[0]}</dt><dd>${esc(r[1])}</dd>`).join('')}${links.length ? `<dt>Linked</dt><dd>${links.map((x) => `${esc(x.label)} ${esc(x.other.name)}`).join('<br>')}</dd>` : ''}${e.notes ? `<dt>Private notes</dt><dd>${esc(e.notes)}</dd>` : ''}${e.aliases?.length ? `<dt>Also called</dt><dd>${esc(e.aliases.join(', '))}</dd>` : ''}</dl><a class="bd-link" href="#/studio/novel/${n.id}/bible?e=${e.id}">Open in ${GUIDE_NAME}</a>` : ''}</li>`;
     };
@@ -2762,7 +3024,9 @@
       const quiet = bible.quiet(entries, chapters());
       const slips = bible.style(all) ? bible.spelling(bible.style(all), text).length : 0;
       btn.innerHTML = `${ICON_BOOK}${GUIDE_NAME}${inCh.length ? ` · ${inCh.length}` : ''}${slips ? ' <span class="b-dot" aria-label="spelling slips"></span>' : ''}`;
+      const plans = bible.ideas(all).filter((x) => x.type === 'chapter' && !x.used && +x.ch === c.chapter_number);
       host.innerHTML = `<div class="bd-head"><h2>In this chapter</h2><button type="button" class="bd-x" data-close aria-label="Close ${GUIDE_NAME}">×</button></div>
+        ${plans.map((x) => `<div class="bd-plan"><b>Your plan for this chapter${x.title ? `: ${esc(x.title)}` : ''}</b><p>${esc(x.text)}</p><a class="bd-link" href="#/studio/novel/${n.id}/bible?view=ideas&f=chapter">Edit in Ideas</a></div>`).join('')}
         ${styleBox(text)}
         <p class="bd-hint">Found by name and alias as you type.</p>
         <ul class="bd-list">${inCh.map(item).join('') || `<li class="bd-none">${entries.length ? `Nobody from ${GUIDE_NAME} is mentioned yet.` : `${GUIDE_NAME} is empty.`}</li>`}</ul>
